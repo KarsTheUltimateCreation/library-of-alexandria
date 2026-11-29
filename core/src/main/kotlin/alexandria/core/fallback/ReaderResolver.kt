@@ -19,6 +19,7 @@ import alexandria.core.sources.SourceRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.joinAll
@@ -221,21 +222,27 @@ class ReaderResolver(
             QualityMode.BEST -> listOf(0, pages.size / 2).distinct()
             QualityMode.BALANCED, QualityMode.DATA_SAVER -> listOf(0)
         }
-        var reachable: Boolean? = null
-        val probes = indices.map { i ->
-            val page = pages[i]
-            try {
-                withProviderTimeout("${r.sourceId} image", PROBE_TIMEOUT_MS) {
-                    ImageProbe.probe(probeClient, page.imageUrl, page.headers.toHeaders(), maxBytes = 48 * 1024)
-                }.also { if (i == 0) reachable = true }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (i == 0) reachable = false
-                null
-            }
+        // Probed at the same time (each one is a separate image request). The first one is timed: how fast this source
+        // serves images is what the reader will feel on every page.
+        var firstMs: Long? = null
+        val probes = coroutineScope {
+            indices.map { i ->
+                async {
+                    val page = pages[i]
+                    try {
+                        val t0 = System.currentTimeMillis()
+                        withProviderTimeout("${r.sourceId} image", PROBE_TIMEOUT_MS) {
+                            ImageProbe.probe(probeClient, page.imageUrl, page.headers.toHeaders(), maxBytes = 48 * 1024)
+                        }.also { if (i == indices.first() && it != null) firstMs = System.currentTimeMillis() - t0 }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+            }.awaitAll()
         }
-        return CandidateEvidence(r, pages, probes, firstPageReachable = reachable)
+        return CandidateEvidence(r, pages, probes, firstPageReachable = probes.first() != null, imageMs = firstMs)
     }
 
     private sealed interface Fetched {
@@ -271,7 +278,10 @@ class ReaderResolver(
         /** A 48 KB header probe that takes longer than this says enough about the provider already. */
         const val PROBE_TIMEOUT_MS = 8_000L
 
-        /** How long other candidates may still take once one candidate is usable. */
-        const val COMPARISON_GRACE_MS = 4_000L
+        /**
+         * How long other candidates may still take once one candidate is usable. A provider slower than this to serve
+         * a page list and its first image is not the one to read from anyway; it stays a fallback.
+         */
+        const val COMPARISON_GRACE_MS = 1_500L
     }
 }

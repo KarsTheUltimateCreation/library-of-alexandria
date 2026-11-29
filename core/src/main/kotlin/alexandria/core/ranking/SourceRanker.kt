@@ -40,6 +40,8 @@ data class CandidateEvidence(
     /** False when the first image could not be fetched at all (HTTP error / network); null when not checked. */
     val firstPageReachable: Boolean? = null,
     val error: Throwable? = null,
+    /** Time the first probed image took to start arriving (its first bytes); null when not measured. */
+    val imageMs: Long? = null,
 )
 
 data class QualityVerdict(val release: Release, val score: Double, val completeness: Double, val notes: List<String>)
@@ -76,6 +78,7 @@ class ChapterQualityAnalyzer(private val ranker: SourceRanker, private val healt
         // Data saver compares sizes relative to the lightest candidate (absolute thresholds hide real differences).
         fun avgBytes(e: CandidateEvidence) = e.probes.filterNotNull().mapNotNull { it.bytes }.average().takeIf { !it.isNaN() }
         val lightest = valid.mapNotNull { avgBytes(it) }.minOrNull()
+        val fastest = valid.mapNotNull { it.imageMs }.minOrNull()
 
         return valid.map { e ->
             val notes = mutableListOf<String>()
@@ -123,6 +126,13 @@ class ChapterQualityAnalyzer(private val ranker: SourceRanker, private val healt
                 else "incomplete (%d/%d pages)".format(pages.size, maxPages.toInt())
             }
             if (e.firstPageReachable == false) { score *= 0.3; notes += "first page unreadable" }
+            // Every page of the chapter comes from the chosen source (and later chapters too, through the series
+            // preference): images much slower than another candidate's cost more than a sharper scan is worth.
+            val ms = e.imageMs
+            if (ms != null && fastest != null && ms >= SLOW_IMAGE_MS && ms > SLOW_RATIO * fastest) {
+                score *= if (ms >= VERY_SLOW_IMAGE_MS) 0.5 else 0.7
+                notes += "slow images (${ms}ms vs ${fastest}ms)"
+            }
             QualityVerdict(e.release, score, completeness, notes)
         }.sortedByDescending { it.score }
     }
@@ -133,5 +143,10 @@ class ChapterQualityAnalyzer(private val ranker: SourceRanker, private val healt
 
         /** Estimated strip length below this fraction of the longest candidate counts as truncated. */
         const val STRIP_TRUNCATED = 0.4
+
+        /** An image this slow, and [SLOW_RATIO] times slower than the fastest candidate's, counts against its source. */
+        const val SLOW_IMAGE_MS = 1_200L
+        const val VERY_SLOW_IMAGE_MS = 4_000L
+        const val SLOW_RATIO = 3
     }
 }

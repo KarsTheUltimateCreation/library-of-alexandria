@@ -161,6 +161,30 @@ class ChapterQualityTest {
     private fun pages(n: Int, prefix: String = "p") = (0 until n).map { ReaderPage(it, "https://img/$prefix$it.jpg") }
 
     @Test
+    fun `a source serving images several times slower loses to a fast one with smaller scans`() {
+        // Measured live: MangaKatana's sharper images took 1–7 s each where WeebCentral served the chapter in ~0.1 s.
+        val ev = listOf(
+            CandidateEvidence(rel("slow"), pages(20, "s"), listOf(ImageInfo(1600, 2400, "jpeg", 500_000)), firstPageReachable = true, imageMs = 1_900),
+            CandidateEvidence(rel("fast"), pages(20, "f"), listOf(ImageInfo(800, 1200, "jpeg", 200_000)), firstPageReachable = true, imageMs = 120),
+        )
+        val verdicts = analyzer.evaluate(ev, AggregatorSettings())
+        assertEquals("fast", verdicts.first().release.sourceId)
+        assertTrue(verdicts.last().notes.any { it.startsWith("slow images") })
+        // Measured live: 2228px double pages at ~40 KB/s (48 KB probe 1.4 s, a page 9–13 s) vs 784px at ~0.1 s.
+        val katana = listOf(
+            CandidateEvidence(rel("katana"), pages(20, "k"), listOf(ImageInfo(2228, 1600, "jpeg", null)), firstPageReachable = true, imageMs = 1_357),
+            CandidateEvidence(rel("wc"), pages(20, "w"), listOf(ImageInfo(784, 1145, "jpeg", 216_589)), firstPageReachable = true, imageMs = 96),
+        )
+        assertEquals("wc", analyzer.evaluate(katana, AggregatorSettings()).first().release.sourceId)
+        // A complete chapter still beats a fast but incomplete one.
+        val partial = listOf(katana[0], katana[1].copy(pages = pages(12, "w")))
+        assertEquals("katana", analyzer.evaluate(partial, AggregatorSettings()).first().release.sourceId)
+        // Not slow enough to matter (both well under a second): resolution still decides.
+        val close = ev.map { it.copy(imageMs = if (it.release.sourceId == "slow") 600L else 200L) }
+        assertEquals("slow", analyzer.evaluate(close, AggregatorSettings()).first().release.sourceId)
+    }
+
+    @Test
     fun `complete chapter beats incomplete higher-resolution chapter`() {
         val ev = listOf(
             CandidateEvidence(rel("a"), pages(12, "a"), listOf(ImageInfo(1600, 2400, "jpeg", 900_000)), firstPageReachable = true),

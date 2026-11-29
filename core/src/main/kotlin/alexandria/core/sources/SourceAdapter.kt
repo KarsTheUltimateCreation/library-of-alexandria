@@ -74,6 +74,12 @@ interface SourceAdapter {
 
     suspend fun popular(page: Int): List<SourceSeries> = emptyList()
 
+    /**
+     * Search with catalogue filters applied by the site itself (provider-only browsing). Null when the provider has
+     * no filtered search; filter values it cannot express are ignored.
+     */
+    suspend fun filtered(query: String, filters: alexandria.core.metadata.CatalogFilters, page: Int): List<SourceSeries>? = null
+
     suspend fun latest(page: Int): List<SourceSeries> = emptyList()
 
     /** Cover candidates beyond the search thumbnail (e.g. MangaDex's original uploads). */

@@ -15,7 +15,9 @@ import alexandria.core.net.parseRetryAfter
 import alexandria.core.net.withProviderTimeout
 import alexandria.core.ranking.ProviderHealth
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -30,6 +32,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -128,6 +131,22 @@ class PacingTest {
             assertEquals(0, health.get("weebcentral").failures)
             assertTrue(currentTime < 2_000, "gave up at once instead of sleeping into the deadline (${currentTime}ms)")
         }
+    }
+
+    @Test
+    fun `a newcomer does not join a rate-limit queue that cannot drain before its deadline`() = runTest {
+        val limiter = RateLimiter(1, 10_000, key = "pacing-backlog-${System.nanoTime()}") { testScheduler.currentTime }
+        limiter.acquire() // the only token
+        // Two callers are already waiting for the next tokens (10 s and 20 s away).
+        val queued = List(2) { launch { limiter.acquire() } }
+        runCurrent()
+        // Its own token would come only after theirs: 30 s, past a 15 s budget. Refused at once, without sleeping.
+        val started = currentTime
+        assertFalse(limiter.acquire(15_000))
+        assertEquals(started, currentTime)
+        // A budget the queue fits in still waits its turn.
+        assertTrue(limiter.acquire(40_000))
+        queued.forEach { it.join() }
     }
 
     @Test

@@ -326,6 +326,9 @@ class RateLimiter(
      */
     fun backlogMs(): Long = (waiters.get() * periodMillis / rate).toLong()
 
+    /** Tokens available right now (approximate, takes none): whether a few requests could be sent without waiting. */
+    fun availableTokens(): Double = if (waiters.get() > 0) 0.0 else minOf(capacity, tokens + (clock() - last) * rate / periodMillis.toDouble())
+
     suspend fun acquire() {
         acquire(null)
     }
@@ -337,6 +340,7 @@ class RateLimiter(
     suspend fun acquire(maxWaitMs: Long?): Boolean {
         var waited = 0L
         while (true) {
+            var queue = 0L
             val wait = mutex.withLock {
                 val now = clock()
                 if (factor < 1.0 && now - slowedAt > RECOVERY_MS) synchronized(this) {
@@ -349,11 +353,16 @@ class RateLimiter(
                     tokens -= 1.0
                     0L
                 } else {
+                    // Callers already waiting take the next tokens first: a newcomer's real wait is behind all of them.
+                    queue = ((waiters.get() + 1 - tokens) * periodMillis / rate).toLong()
                     ((1.0 - tokens) * periodMillis / rate).toLong().coerceAtLeast(10)
                 }
             }
             if (wait == 0L) return true
             if (maxWaitMs != null && waited + wait > maxWaitMs) return false
+            // Joining a queue that cannot drain in time would only end in a timeout (seen live: searches queued 14–18 s
+            // behind nhentai's 2-per-20-s search limit, then failed); give up now so the caller falls back at once.
+            if (maxWaitMs != null && waited == 0L && queue > maxWaitMs) return false
             waiters.incrementAndGet()
             try { delay(wait) } finally { waiters.decrementAndGet() }
             waited += wait
@@ -374,5 +383,8 @@ class RateLimiter(
 
         /** Current backlog of the shared limiter [key] (0 when there is none). Providers' limiters use their id. */
         fun backlogMs(key: String): Long = shared[key]?.backlogMs() ?: 0L
+
+        /** Tokens the shared limiter [key] has available now; null when there is no such limiter. */
+        fun availableTokens(key: String): Double? = shared[key]?.availableTokens()
     }
 }

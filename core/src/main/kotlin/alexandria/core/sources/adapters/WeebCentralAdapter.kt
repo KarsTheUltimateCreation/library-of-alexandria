@@ -1,5 +1,6 @@
 package alexandria.core.sources.adapters
 
+import alexandria.core.metadata.CatalogFilters
 import alexandria.core.model.ContentKind
 import alexandria.core.model.PublicationStatus
 import alexandria.core.model.ReaderPage
@@ -31,14 +32,50 @@ class WeebCentralAdapter(ctx: AdapterContext) : HtmlAdapter(ctx) {
 
     override suspend fun latest(page: Int) = searchData("", "Latest Updates", page)
 
-    private suspend fun searchData(text: String, sort: String, page: Int = 1): List<SourceSeries> {
+    override suspend fun filtered(query: String, filters: CatalogFilters, page: Int): List<SourceSeries> {
+        val text = query.replace(EXCLUDED_SEARCH_CHARS, " ").trim()
+        val (sort, order) = when (filters.sortBy) {
+            "name_asc" -> "Alphabet" to "Ascending"
+            "name_desc" -> "Alphabet" to "Descending"
+            "latest" -> "Latest Updates" to "Descending"
+            "published_start_date_desc" -> "Recently Added" to "Descending"
+            "published_start_date_asc" -> "Recently Added" to "Ascending"
+            "score_desc" -> "Subscribers" to "Descending"
+            null -> (if (text.isEmpty()) "Popularity" else "Best Match") to "Descending"
+            else -> "Popularity" to "Descending"
+        }
+        val ratings = filters.contentRatings.toSet()
+        val adult = when {
+            ratings.isEmpty() -> "Any"
+            ratings.none { it in ADULT_RATINGS } -> "False"
+            ratings.all { it in ADULT_RATINGS } -> "True"
+            else -> "Any"
+        }
+        val extra = buildList {
+            filters.types.mapNotNull { TYPES[it] }.forEach { add("included_type" to it) }
+            filters.statuses.mapNotNull { STATUSES[it] }.forEach { add("included_status" to it) }
+            filters.genres.mapNotNull(::tag).forEach { add("included_tag" to it) }
+            filters.excludedGenres.mapNotNull(::tag).forEach { add("excluded_tag" to it) }
+        }
+        return searchData(text, sort, page, order, adult, extra)
+    }
+
+    private suspend fun searchData(
+        text: String,
+        sort: String,
+        page: Int = 1,
+        order: String = "Descending",
+        adult: String = "Any",
+        extra: List<Pair<String, String>> = emptyList(),
+    ): List<SourceSeries> {
         val url = "$baseUrl/search/data".toHttpUrl().newBuilder()
             .addQueryParameter("text", text)
             .addQueryParameter("sort", sort)
-            .addQueryParameter("order", "Descending")
+            .addQueryParameter("order", order)
             .addQueryParameter("official", "Any")
             .addQueryParameter("anime", "Any")
-            .addQueryParameter("adult", "Any")
+            .addQueryParameter("adult", adult)
+            .apply { extra.forEach { (k, v) -> addQueryParameter(k, v) } }
             .addQueryParameter("display_mode", "Full Display")
             .addQueryParameter("limit", "32")
             .addQueryParameter("offset", ((page - 1) * 32).toString())
@@ -122,5 +159,22 @@ class WeebCentralAdapter(ctx: AdapterContext) : HtmlAdapter(ctx) {
     companion object {
         const val ID = "weebcentral"
         private val EXCLUDED_SEARCH_CHARS = Regex("[!#:(),-]")
+
+        private val ADULT_RATINGS = setOf("erotica", "pornographic")
+        private val TYPES = mapOf("manga" to "Manga", "manhwa" to "Manhwa", "manhua" to "Manhua", "oel" to "OEL")
+        private val STATUSES = mapOf("releasing" to "Ongoing", "completed" to "Complete", "hiatus" to "Hiatus", "cancelled" to "Canceled")
+
+        /** The site's tag names (search form, Nov 2026); catalogue genres without a counterpart are ignored. */
+        private val TAGS = listOf(
+            "Action", "Adult", "Adventure", "Comedy", "Doujinshi", "Drama", "Ecchi", "Fantasy", "Gender Bender", "Harem",
+            "Hentai", "Historical", "Horror", "Isekai", "Josei", "Martial Arts", "Mature", "Mecha", "Mystery", "Psychological",
+            "Romance", "School Life", "Sci-fi", "Seinen", "Shoujo", "Shoujo Ai", "Shounen", "Shounen Ai", "Slice of Life",
+            "Smut", "Sports", "Supernatural", "Tragedy", "Yaoi", "Yuri",
+        ).associateBy { key(it) }
+        private val TAG_ALIASES = mapOf("boyslove" to "Yaoi", "girlslove" to "Yuri", "erotica" to "Smut")
+
+        private fun key(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
+
+        internal fun tag(genre: String): String? = key(genre).let { TAGS[it] ?: TAG_ALIASES[it] }
     }
 }

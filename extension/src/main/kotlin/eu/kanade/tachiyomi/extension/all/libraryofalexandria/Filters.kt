@@ -6,9 +6,8 @@ import eu.kanade.tachiyomi.source.model.FilterList
 
 /**
  * Browse/search filters. With MangaBaka enabled they are applied by its catalogue search. In the default
- * provider-only mode they are applied to the providers' results as far as each provider reports the field
- * (see alexandria.core.merge.LocalFilters): unreported values do not match include filters, and only title sorting
- * is available.
+ * provider-only mode they go to the first browsing source with a filtered search of its own (WeebCentral), which
+ * ignores values it has no counterpart for; without one they fall back to alexandria.core.merge.LocalFilters.
  */
 object Filters {
 
@@ -72,7 +71,7 @@ object Filters {
     private class GenreGroup(options: List<Option>) : Filter.Group<GenreState>("Genres (tap twice to exclude)", options.map { GenreState(it) })
 
     fun list(): FilterList = FilterList(
-        Filter.Header("Without MangaBaka, filters apply to what sources report"),
+        Filter.Header("Without MangaBaka, filters use WeebCentral's catalogue"),
         SortFilter(),
         OptionGroup("Type", TYPES),
         OptionGroup("Status", STATUSES),
