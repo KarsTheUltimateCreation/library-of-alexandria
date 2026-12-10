@@ -83,6 +83,8 @@ class MangaDexAdapter(private val ctx: AdapterContext) : SourceAdapter {
         return get<MdList<MdManga>>(url).data.map { it.toSeries() }
     }
 
+    override val hasUpdateFeed: Boolean get() = true
+
     /**
      * Recently readable chapters, newest first, with exactly the filters of [chapters] (English, the same ratings, no
      * future, external, empty or unavailable chapters): a series missing here has no new chapter its list would show.

@@ -1031,7 +1031,18 @@ class Aggregator(
                 early != null -> early.await()
                 // A provider in cool-down would only time out again: use its last known list straight away.
                 registry.health.isCircuitOpen(sid) -> null
-                else -> chapterFlights.run(cacheKey) { gate.withPermit { guarded(adapter, settings) { adapter.chapters(b.series, settings.languages) } } }
+                else -> chapterFlights.run(cacheKey) {
+                    gate.withPermit {
+                        guarded(adapter, settings) {
+                            adapter.chapters(b.series, settings.languages).also { list ->
+                                // A list that suddenly parses empty for a series that had chapters: the page layout probably
+                                // changed. A parse failure, not a success (in a row across series they open the provider's
+                                // circuit, see ProviderHealth.isBroken); the last known list is used meanwhile.
+                                check(list.isNotEmpty() || (state.lists[sid]?.size ?: 0) < 3) { "$sid listed no chapters for ${b.series.id}" }
+                            }
+                        }
+                    }
+                }
             }
             if (!fresh.isNullOrEmpty()) {
                 fetchedNow[sid] = true
@@ -1592,6 +1603,53 @@ class Aggregator(
     }
 
     private fun enabledIds(settings: AggregatorSettings): Set<String> = registry.enabled(settings).map { it.id }.toSet()
+
+    // ---------------------------------------------------------------- diagnostics, link export
+
+    /**
+     * One line per enabled provider: success rate, usual latency, state (ok, cooling down, broken: blocked or pages no
+     * longer parse), and whether it has an update feed. Shown in the settings (the hosts have no other UI).
+     */
+    fun healthReport(settings: AggregatorSettings): String = registry.enabled(settings, includeUnhealthy = true).joinToString("\n") { a ->
+        val h = registry.health.get(a.id)
+        val state = when {
+            registry.health.isBroken(a.id) && registry.health.isCircuitOpen(a.id) -> "broken (${h.lastKind?.lowercase()}), retried periodically"
+            registry.health.isCircuitOpen(a.id) -> "cooling down after ${h.consecutiveFailures} failures"
+            h.successes + h.failures == 0 -> "not used yet"
+            else -> "ok"
+        }
+        val rate = if (h.successes + h.failures == 0) "" else " · ${(100.0 * h.successes / (h.successes + h.failures)).toInt()}% ok"
+        val latency = if (h.avgLatencyMs > 0) " · ~${h.avgLatencyMs} ms" else ""
+        "${a.name}: $state$rate$latency" + if (a.hasUpdateFeed) " · update feed" else ""
+    }
+
+    /**
+     * Confirmed links of the series known to this device, in the manual-links syntax (`<series> = <provider>:<id>, …`),
+     * one series per line: to keep, or to import on another device ([importLinks]). The entry source itself is implied.
+     */
+    fun exportLinks(): String = cache.keys("state:").sorted().mapNotNull { k ->
+        val state = cache.get(k, SeriesState.serializer(), Long.MAX_VALUE) ?: return@mapNotNull null
+        val anchor = SeriesKey.parse(state.key) as? SeriesKey.Provider
+        val links = state.bindings.filter { (sid, b) -> !b.unverified && !(anchor != null && sid == anchor.sourceId && b.series.id == anchor.seriesId) }
+            .toSortedMap().map { (sid, b) -> "$sid:${b.series.id}" }
+        if (links.isEmpty()) null else "${state.key} = ${links.joinToString(", ")}"
+    }.joinToString("\n")
+
+    /**
+     * Merges exported links into the manual-links text [current]: series already configured keep their entries, links
+     * they lack are added. Returns the new text, or null when [text] holds no valid line.
+     */
+    fun importLinks(current: String, text: String): String? {
+        val incoming = AggregatorSettings.parseManualLinks(text).filterKeys { SeriesKey.parse(it) != null }
+        if (incoming.isEmpty()) return null
+        val merged = LinkedHashMap(AggregatorSettings.parseManualLinks(current))
+        incoming.forEach { (series, links) ->
+            val have = merged[series].orEmpty()
+            val sources = have.map { it.substringBefore(':') }.toSet()
+            merged[series] = have + links.filter { it.substringBefore(':') !in sources }
+        }
+        return merged.entries.joinToString("; ") { (k, v) -> "$k = ${v.joinToString(", ")}" }
+    }
 
     // ---------------------------------------------------------------- library-update plan ([RefreshPolicy])
 

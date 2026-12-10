@@ -21,6 +21,8 @@ data class HealthStats(
     val avgLatencyMs: Long = 0,
     val lastFailureAt: Long = 0,
     val consecutiveFailures: Int = 0,
+    /** Kind of the last failure ([ErrorKind] name): blocked or unparseable pages mean a broken provider, not a blip. */
+    val lastKind: String? = null,
 ) {
     /** Laplace-smoothed success rate so a new provider starts at a neutral 0.5–0.8 instead of 0 or 1. */
     val successRate: Double get() = (successes + 4.0) / (successes + failures + 5.0)
@@ -66,18 +68,30 @@ class ProviderHealth(private val store: KeyValueStore?, private val clock: () ->
                 timeouts = s.timeouts + if (kind == ErrorKind.TIMEOUT) 1 else 0,
                 lastFailureAt = clock(),
                 consecutiveFailures = s.consecutiveFailures + 1,
+                lastKind = kind.name,
             )
         }
         maybePersist()
     }
 
-    /** True while a provider is in cool-down after ≥3 consecutive failures (2 minutes, doubling, at most 30). */
+    /**
+     * True while a provider is in cool-down after ≥3 consecutive failures: 2 minutes, doubling, at most 30 — or at most
+     * [BROKEN_MAX_MS] when the failures are structural ([isBroken]: blocked, or pages that no longer parse), which do
+     * not clear in minutes. Half-open: after each cool-down one call goes through; a success closes the circuit.
+     */
     fun isCircuitOpen(source: String): Boolean {
         val s = stats[source] ?: return false
         if (s.consecutiveFailures < 3) return false
-        val coolDown = (2 * 60_000L shl (s.consecutiveFailures - 3).coerceAtMost(4)).coerceAtMost(30 * 60_000L)
+        val cap = if (isBroken(s)) BROKEN_MAX_MS else 30 * 60_000L
+        val coolDown = (2 * 60_000L shl (s.consecutiveFailures - 3).coerceAtMost(8)).coerceAtMost(cap)
         return clock() - s.lastFailureAt < coolDown
     }
+
+    /** Failing for structural reasons: blocked (401/403, challenge pages) or pages that no longer parse. */
+    fun isBroken(source: String): Boolean = stats[source]?.let(::isBroken) == true
+
+    private fun isBroken(s: HealthStats) =
+        s.consecutiveFailures >= 3 && (s.lastKind == ErrorKind.BLOCKED.name || s.lastKind == ErrorKind.PARSE.name)
 
     /**
      * Timeout for one call to [source]: about five times its usual latency plus a margin, between [MIN_TIMEOUT_MS]
@@ -131,5 +145,8 @@ class ProviderHealth(private val store: KeyValueStore?, private val clock: () ->
     companion object {
         const val KEY = "loa.health"
         const val MIN_TIMEOUT_MS = 6_000L
+
+        /** Longest cool-down of a structurally broken provider (one probe call per cool-down). */
+        const val BROKEN_MAX_MS = 6 * 60 * 60_000L
     }
 }

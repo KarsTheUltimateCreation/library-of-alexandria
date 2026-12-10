@@ -363,6 +363,61 @@ class OverhaulRegressionTest {
         assertEquals(12, next.chapters!!.size, "beta's chapters from the next update on")
     }
 
+    // ------------------------------------------------------------------ broken providers, diagnostics, link transfer
+
+    @Test
+    fun `blocked or unparseable providers get a long half-open circuit, transient errors a short one`() {
+        var t = 0L
+        val health = ProviderHealth(null) { t }
+        repeat(8) { health.recordFailure("down", alexandria.core.net.ErrorKind.SERVER); health.recordFailure("blocked", alexandria.core.net.ErrorKind.BLOCKED) }
+        assertTrue(health.isBroken("blocked"))
+        assertFalse(health.isBroken("down"))
+        t += 31 * RefreshPolicy.MINUTE
+        assertFalse(health.isCircuitOpen("down"), "a server outage is retried within 30 minutes")
+        assertTrue(health.isCircuitOpen("blocked"), "a blocked provider is not hammered")
+        t += 6 * RefreshPolicy.HOUR
+        assertFalse(health.isCircuitOpen("blocked"), "half-open: one probe after the cool-down")
+        health.recordSuccess("blocked", 300)
+        assertFalse(health.isBroken("blocked"))
+    }
+
+    @Test
+    fun `a list that suddenly parses empty counts as a parse failure and keeps its chapters`() = runTest {
+        val alpha = Chapters("alpha", (1..10).toList())
+        val agg = aggregator(listOf(alpha))
+        val s = AggregatorSettings(qualityOptimization = false)
+        val key = SeriesKey.Provider("alpha", "s-alpha")
+        var update = agg.update(key, null, true, true, s)
+        alpha.numbers = emptyList() // the page layout changed
+        repeat(3) {
+            now += 2 * RefreshPolicy.HOUR
+            update = agg.update(key, update.state, false, true, s)
+            assertEquals(10, update.chapters?.size ?: 10, "the last known list is kept")
+        }
+        assertTrue(agg.registry.health.isBroken("alpha"))
+        assertTrue("broken" in agg.healthReport(s), agg.healthReport(s))
+    }
+
+    @Test
+    fun `confirmed links export and import in the manual-links syntax`() = runTest {
+        val alpha = Chapters("alpha", (1..10).toList())
+        val beta = Chapters("beta", (1..12).toList())
+        val agg = aggregator(listOf(alpha, beta))
+        agg.update(SeriesKey.Provider("alpha", "s-alpha"), null, true, true, AggregatorSettings(qualityOptimization = false))
+        val exported = agg.exportLinks()
+        assertEquals("p:alpha:s-alpha = beta:s-beta", exported)
+        assertEquals(mapOf("p:alpha:s-alpha" to listOf("beta:s-beta")), AggregatorSettings.parseManualLinks(exported))
+
+        val other = aggregator(listOf(alpha, beta))
+        // Existing manual entries win; new series and missing providers are added; junk is refused.
+        val merged = other.importLinks("p:alpha:s-alpha = beta:-; p:x:1 = alpha:9", exported + "\np:gamma:7 = beta:b7")!!
+        assertEquals(
+            mapOf("p:alpha:s-alpha" to listOf("beta:-"), "p:x:1" to listOf("alpha:9"), "p:gamma:7" to listOf("beta:b7")),
+            AggregatorSettings.parseManualLinks(merged),
+        )
+        assertNull(other.importLinks("", "hello world"))
+    }
+
     // ------------------------------------------------------------------ cache
 
     @Test

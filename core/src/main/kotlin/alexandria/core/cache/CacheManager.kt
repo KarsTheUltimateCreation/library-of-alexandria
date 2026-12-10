@@ -110,6 +110,9 @@ class CacheManager(
 
     fun persistedCount(): Int = store.keys().count { it.startsWith(PREFIX) }
 
+    /** Persisted keys starting with [prefix] (without the store prefix), from the index: no value is read. */
+    fun keys(prefix: String): List<String> = index().keys.filter { it.startsWith(prefix) }
+
     private fun remember(key: String, e: Entry) {
         memory.put(key, e)?.let { memoryChars.addAndGet(-it.v.length.toLong()) }
         memoryChars.addAndGet(e.v.length.toLong())

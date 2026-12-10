@@ -39,6 +39,8 @@ class MangaPillAdapter(ctx: AdapterContext, override val baseUrl: String = "http
         return document("$baseUrl/chapters").select(".grid > div:not([class])").mapNotNull { card(it) }.distinctBy { it.id }
     }
 
+    override val hasUpdateFeed: Boolean get() = true
+
     /**
      * The /chapters page: the latest ~120 chapter releases (about two days), newest first, each with its exact time.
      * There is no second page: a series whose last check is older than the page reaches gets no verdict (null).
