@@ -18,6 +18,7 @@ import alexandria.core.ranking.ProviderHealth
 import alexandria.core.reconciliation.ChapterReconciler
 import alexandria.core.reconciliation.HostNumbers
 import alexandria.core.reconciliation.Release
+import alexandria.core.refresh.RefreshPolicy
 import alexandria.core.reliability.fakeImageClient
 import alexandria.core.sources.AdapterContext
 import alexandria.core.sources.SourceAdapter
@@ -119,7 +120,9 @@ class OverhaulRegressionTest {
         override fun seriesWebUrl(seriesId: String) = "$baseUrl/$seriesId"
     }
 
-    private fun aggregator(adapters: List<SourceAdapter>, store: InMemoryStore = InMemoryStore(), now: () -> Long = { 1_000_000L }): Aggregator {
+    private var now = 1_000_000L
+
+    private fun aggregator(adapters: List<SourceAdapter>, store: InMemoryStore = InMemoryStore(), now: () -> Long = { this.now }): Aggregator {
         val cache = CacheManager(store, clock = now)
         val client = OkHttpClient()
         val json = Json { ignoreUnknownKeys = true }
@@ -272,15 +275,53 @@ class OverhaulRegressionTest {
         assertTrue("beta" in first.state.bindings)
         val host = first.chapters!!.map { HostChapter(it.url, it.name, it.releases.take(3)) }
 
-        // The extension's caches are gone (evicted, cleared); beta is down.
+        // Hours later the extension's caches are gone (evicted, cleared); beta is down.
+        now += 7 * RefreshPolicy.HOUR
         val fresh = aggregator(listOf(alpha, beta), InMemoryStore())
         beta.fail = true
+        alpha.numbers = (1..11).toList() // alpha caught up a chapter: the list changed
         val during = fresh.update(key, first.state, false, true, s, hostChapters = host)
-        assertEquals(first.chapters!!.map { it.url }, during.chapters!!.map { it.url }, "chapters 11-14 (beta only) are kept")
+        assertEquals(first.chapters!!.map { it.url }, during.chapters!!.map { it.url }, "chapters 12-14 (beta only) are kept")
+        assertEquals(setOf("alpha", "beta"), during.chapters!!.first { it.url.endsWith("c:11") }.releases.map { it.sourceId }.toSet())
         assertTrue(during.unavailableSources.isEmpty(), "beta's list was rebuilt, so the host need not guess")
         // Reading one of them still resolves beta's release.
         val ch14 = during.chapters!!.first { it.url.endsWith("c:14") }
         assertEquals("beta", ch14.releases.single().sourceId)
+    }
+
+    @Test
+    fun `library updates reuse current lists and leave an unchanged host list alone`() = runTest {
+        val alpha = Chapters("alpha", (1..10).toList())
+        val beta = Chapters("beta", (1..12).toList())
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val counting = object : SourceAdapter by alpha {
+            override suspend fun chapters(series: SourceSeries, languages: List<String>) = alpha.chapters(series, languages).also { calls.incrementAndGet() }
+        }
+        val agg = aggregator(listOf(counting, beta))
+        val s = AggregatorSettings(qualityOptimization = false)
+        val key = SeriesKey.Provider("alpha", "s-alpha")
+        val first = agg.update(key, null, true, true, s)
+        val host = first.chapters!!.map { HostChapter(it.url, it.name, it.releases) }
+        val opened = calls.get()
+
+        now += 5 * RefreshPolicy.MINUTE
+        val soon = agg.update(key, first.state, false, true, s, hostChapters = host)
+        assertEquals(opened, calls.get(), "within the interval nothing is asked")
+        assertNull(soon.chapters, "the host keeps its list")
+
+        now += 2 * RefreshPolicy.HOUR
+        val later = agg.update(key, soon.state, false, true, s, hostChapters = host)
+        assertEquals(opened + 1, calls.get(), "past it the list is asked again")
+        assertNull(later.chapters, "same chapters: still nothing to rewrite")
+
+        alpha.numbers = (1..13).toList()
+        now += 2 * RefreshPolicy.HOUR
+        val changed = agg.update(key, later.state, false, true, s, hostChapters = host)
+        assertEquals(13, changed.chapters!!.size, "a new chapter is delivered")
+
+        // Without the host's chapters (a host that does not pass them) the list is always delivered.
+        now += 2 * RefreshPolicy.HOUR
+        assertNotNull(agg.update(key, changed.state, false, true, s).chapters)
     }
 
     // ------------------------------------------------------------------ cache

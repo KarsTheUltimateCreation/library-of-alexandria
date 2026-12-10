@@ -1,5 +1,7 @@
 package alexandria.core.sources.adapters
 
+import alexandria.core.refresh.FeedEntry
+import alexandria.core.refresh.FeedPage
 import alexandria.core.model.ContentKind
 import alexandria.core.model.PublicationStatus
 import alexandria.core.model.ReaderPage
@@ -35,6 +37,21 @@ class MangaPillAdapter(ctx: AdapterContext, override val baseUrl: String = "http
     override suspend fun latest(page: Int): List<SourceSeries> {
         if (page > 1) return emptyList()
         return document("$baseUrl/chapters").select(".grid > div:not([class])").mapNotNull { card(it) }.distinctBy { it.id }
+    }
+
+    /**
+     * The /chapters page: the latest ~120 chapter releases (about two days), newest first, each with its exact time.
+     * There is no second page: a series whose last check is older than the page reaches gets no verdict (null).
+     */
+    override suspend fun updates(page: Int): FeedPage? {
+        if (page > 1) return null
+        val entries = document("$baseUrl/chapters").select(".grid > div:not([class])").mapNotNull { el ->
+            val id = card(el)?.id ?: return@mapNotNull null
+            val at = el.selectFirst("time-ago[datetime]")?.attr("datetime")
+                ?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() } ?: return@mapNotNull null
+            FeedEntry(id, at)
+        }
+        return FeedPage(entries, hasMore = true)
     }
 
     /**

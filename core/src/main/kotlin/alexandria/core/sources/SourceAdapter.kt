@@ -82,6 +82,13 @@ interface SourceAdapter {
 
     suspend fun latest(page: Int): List<SourceSeries> = emptyList()
 
+    /**
+     * One page (1-based) of the provider's feed of recently updated series with the time each last gained a chapter,
+     * newest first; null when the provider has none. Lets one request tell a library update which of many series
+     * changed ([alexandria.core.refresh.UpdateFeeds]). Series ids must match [SourceSeries.id].
+     */
+    suspend fun updates(page: Int): alexandria.core.refresh.FeedPage? = null
+
     /** Cover candidates beyond the search thumbnail (e.g. MangaDex's original uploads). */
     suspend fun covers(series: SourceSeries): List<CoverCandidate> =
         listOfNotNull(series.coverUrl?.let { CoverCandidate(it, id, CoverOrigin.PROVIDER_THUMBNAIL.name, headers = imageHeaders(it)) })
