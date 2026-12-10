@@ -144,7 +144,39 @@ object ServiceGate {
 
     fun isCoolingDown(service: String, now: Long = System.currentTimeMillis()) = remainingCoolDown(service, now) > 0
 
+    private val tiers = ConcurrentHashMap<String, Array<Semaphore>>()
+
     internal fun slots(service: String): Semaphore = slots.getOrPut(service) { Semaphore(MAX_CONCURRENT) }
+
+    /**
+     * Holds a concurrency slot of [service] for a request of priority [level]. Lower priorities may hold fewer of its
+     * [MAX_CONCURRENT] slots (normal at most one less, bulk at most two less), so a reading request always finds a slot
+     * free or next in line instead of queueing behind requests that are themselves waiting for rate-limit tokens.
+     */
+    internal suspend fun acquireSlot(service: String, level: Int) {
+        val t = tiers.getOrPut(service) { arrayOf(Semaphore((MAX_CONCURRENT - 1).coerceAtLeast(1)), Semaphore((MAX_CONCURRENT - 2).coerceAtLeast(1))) }
+        // Always in the same order (bulk tier, normal tier, slot), so no two requests can wait for each other.
+        if (level >= RequestPriority.BULK.level) t[1].acquire()
+        try {
+            if (level >= RequestPriority.NORMAL.level) t[0].acquire()
+            try {
+                slots(service).acquire()
+            } catch (e: Throwable) {
+                if (level >= RequestPriority.NORMAL.level) t[0].release()
+                throw e
+            }
+        } catch (e: Throwable) {
+            if (level >= RequestPriority.BULK.level) t[1].release()
+            throw e
+        }
+    }
+
+    internal fun releaseSlot(service: String, level: Int) {
+        slots(service).release()
+        val t = tiers[service] ?: return
+        if (level >= RequestPriority.NORMAL.level) t[0].release()
+        if (level >= RequestPriority.BULK.level) t[1].release()
+    }
 
     /** For tests and "clear everything". */
     fun reset() {
@@ -186,7 +218,7 @@ private fun serviceKey(request: Request, limiter: RateLimiter?) = limiter?.key ?
 private suspend fun <T> withClearance(service: String, limiter: RateLimiter?, budget: RequestBudget?, block: suspend () -> T): T {
     val started = netNow()
     fun affordable(now: Long) = budget?.let { (it.remainingMs(now) - RetryPolicy.MIN_ATTEMPT_MS).coerceAtLeast(0) }
-    val slots = ServiceGate.slots(service)
+    val level = requestLevel()
     suspend fun coolDown() {
         val cd = ServiceGate.remainingCoolDown(service, netNow())
         if (cd > 0) {
@@ -199,7 +231,7 @@ private suspend fun <T> withClearance(service: String, limiter: RateLimiter?, bu
     // Taking it first let tokens pile up while slow responses held every slot, then released them as a burst.
     val wait: suspend () -> Unit = {
         coolDown()
-        slots.acquire()
+        ServiceGate.acquireSlot(service, level)
         try {
             coolDown() // a 429 may have arrived while this request waited for its slot
             if (limiter != null) {
@@ -207,7 +239,7 @@ private suspend fun <T> withClearance(service: String, limiter: RateLimiter?, bu
                 if (!limiter.acquire(max)) throw ProviderTimeoutException(budget?.owner ?: service, max ?: 0, ProviderTimeoutException.Phase.QUEUED)
             }
         } catch (e: Throwable) {
-            slots.release()
+            ServiceGate.releaseSlot(service, level)
             throw e
         }
     }
@@ -217,7 +249,7 @@ private suspend fun <T> withClearance(service: String, limiter: RateLimiter?, bu
         budget?.startedRequest()
         return block()
     } finally {
-        slots.release()
+        ServiceGate.releaseSlot(service, level)
     }
 }
 
@@ -298,6 +330,11 @@ class RateLimiter(
     private var last = clock()
     private val waiters = java.util.concurrent.atomic.AtomicInteger()
 
+    /** Callers waiting per [RequestPriority] level: a token is left for a waiting caller of higher priority. */
+    private val waiting = java.util.concurrent.atomic.AtomicIntegerArray(RequestPriority.LEVELS)
+
+    private fun waitingAbove(level: Int): Int = (0 until level).sumOf { waiting.get(it) }
+
     /**
      * Share of the configured rate currently allowed (adaptive): halved by each 429 burst ([slowDown]), raised by
      * half again after every [RECOVERY_MS] without one, back to the full rate. A site stricter than the configured
@@ -338,6 +375,7 @@ class RateLimiter(
      * the wait would be longer, so the caller can give up instead of sleeping past its deadline.
      */
     suspend fun acquire(maxWaitMs: Long?): Boolean {
+        val level = requestLevel()
         var waited = 0L
         while (true) {
             var queue = 0L
@@ -349,13 +387,15 @@ class RateLimiter(
                 }
                 tokens = minOf(capacity, tokens + (now - last) * rate / periodMillis.toDouble())
                 last = now
-                if (tokens >= 1.0) {
+                // Higher-priority callers already waiting get the next tokens (see [RequestPriority]).
+                val ahead = waitingAbove(level)
+                if (tokens >= 1.0 + ahead) {
                     tokens -= 1.0
                     0L
                 } else {
                     // Callers already waiting take the next tokens first: a newcomer's real wait is behind all of them.
                     queue = ((waiters.get() + 1 - tokens) * periodMillis / rate).toLong()
-                    ((1.0 - tokens) * periodMillis / rate).toLong().coerceAtLeast(10)
+                    ((1.0 + ahead - tokens) * periodMillis / rate).toLong().coerceAtLeast(10)
                 }
             }
             if (wait == 0L) return true
@@ -364,7 +404,8 @@ class RateLimiter(
             // behind nhentai's 2-per-20-s search limit, then failed); give up now so the caller falls back at once.
             if (maxWaitMs != null && waited == 0L && queue > maxWaitMs) return false
             waiters.incrementAndGet()
-            try { delay(wait) } finally { waiters.decrementAndGet() }
+            waiting.incrementAndGet(level)
+            try { delay(wait) } finally { waiters.decrementAndGet(); waiting.decrementAndGet(level) }
             waited += wait
         }
     }

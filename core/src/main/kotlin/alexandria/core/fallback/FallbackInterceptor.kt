@@ -2,6 +2,7 @@ package alexandria.core.fallback
 
 import alexandria.core.config.AggregatorSettings
 import alexandria.core.config.SourcePolicy
+import alexandria.core.net.RequestPriority
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -77,11 +78,11 @@ class FallbackInterceptor(
 
         for (alt in fallbacks.take(MAX_ALTERNATIVES)) {
             val pages = runCatching {
-                runBlocking { gate.withPermit { resolver.alternatePages(chapterRef, alt, s) } }
+                runBlocking(RequestPriority.INTERACTIVE) { gate.withPermit { resolver.alternatePages(chapterRef, alt, s) } }
             }.getOrNull() ?: continue
             // Same position only with evidence that both releases list the same images in the same order.
-            val listed = runCatching { runBlocking { resolver.alignedPage(resolution, pages, index) } }.getOrNull() ?: continue
-            val page = runCatching { runBlocking { resolver.image(alt.sourceId, listed, s) } }.getOrNull() ?: continue
+            val listed = runCatching { runBlocking(RequestPriority.INTERACTIVE) { resolver.alignedPage(resolution, pages, index) } }.getOrNull() ?: continue
+            val page = runCatching { runBlocking(RequestPriority.INTERACTIVE) { resolver.image(alt.sourceId, listed, s) } }.getOrNull() ?: continue
             val url = page.imageUrl.toHttpUrlOrNull() ?: continue
             val altRequest = request.newBuilder().url(url).apply {
                 page.headers.forEach { (k, v) -> header(k, v) }

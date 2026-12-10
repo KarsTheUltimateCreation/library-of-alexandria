@@ -207,16 +207,21 @@ class ReaderResolver(
             return try {
                 withProviderTimeout("alignment probe", ALIGN_PROBE_MS) {
                     ImageProbe.probe(probeClient, FallbackInterceptor.stripTag(page.imageUrl), page.headers.toHeaders(), maxBytes = 32 * 1024)
-                }?.let { PageAlignment.Dims(it.width, it.height) }
+                }?.let { PageAlignment.Dims(it.width, it.height, it.bytes) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 null
             }
         }
-        val target = PageAlignment.map(index, res.pages.size, altPages.size, { dims(res.pages.getOrNull(it)) }, { dims(altPages.getOrNull(it)) })
-        if (target != null && target != index) log("chapter ${res.chapterRef}: page $index replaced by page $target of another release (pages aligned by size)")
-        return target?.let { altPages.getOrNull(it) }
+        val decision = PageAlignment.decide(index, res.pages.size, altPages.size, { dims(res.pages.getOrNull(it)) }, { dims(altPages.getOrNull(it)) })
+        when {
+            decision == null -> log("chapter ${res.chapterRef}: page $index not substituted (no matching page found on the other release)")
+            decision.evidence == PageAlignment.Evidence.UNVERIFIED ->
+                log("chapter ${res.chapterRef}: page $index replaced by the same position of another release with the same page count (order not verifiable: uniform page sizes)")
+            decision.target != index -> log("chapter ${res.chapterRef}: page $index replaced by page ${decision.target} of another release (${decision.evidence})")
+        }
+        return decision?.let { altPages.getOrNull(it.target) }
     }
 
     /** The actual image of [page] ([ReaderPage.lazy] pages are viewer pages that must be resolved first). */
