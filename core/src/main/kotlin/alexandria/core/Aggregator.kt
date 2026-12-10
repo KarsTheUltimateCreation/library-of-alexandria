@@ -780,6 +780,10 @@ class Aggregator(
             throw e
         }
 
+        // List marks of every build in this update (a rebuild after linking more sources reuses the lists fetched a
+        // moment ago without marking them again).
+        val marks = HashMap(built?.marks.orEmpty())
+
         // 5. Progressive discovery: search the remaining providers only when the linked ones leave chapters missing,
         //    fail, or are too few to fall back on. Only for host-requested updates: an internal rebuild (resolving the
         //    pages of a chapter being opened) must not wait for searches. Library updates do it at most twice a day.
@@ -812,7 +816,7 @@ class Aggregator(
                 )
                 saveState(state)
                 log("coverage for ${key.value}: promoted spare ${promote.joinToString { it.key }}")
-                built = buildChapters(key, state, settings, Refresh.ROUTINE, background, host = hostChapters)
+                built = buildChapters(key, state, settings, Refresh.ROUTINE, background, host = hostChapters).also { marks.putAll(it.marks) }
             }
         }
 
@@ -833,7 +837,7 @@ class Aggregator(
                 if (added.isNotEmpty()) {
                     log("coverage for ${key.value}: linked ${added.joinToString()} after a wider search")
                     // Lists fetched a moment ago are reused; only the newly linked providers are asked.
-                    built = buildChapters(key, state, settings, Refresh.ROUTINE, background, host = hostChapters)
+                    built = buildChapters(key, state, settings, Refresh.ROUTINE, background, host = hostChapters).also { marks.putAll(it.marks) }
                 }
             }
         }
@@ -843,7 +847,7 @@ class Aggregator(
             // The series remembers its lists (marks), its release cadence and what the host's list was built from.
             val previous = state.builtWith
             state = state.copy(
-                lists = (state.lists + b.marks).filterKeys { it in state.bindings },
+                lists = (state.lists + marks).filterKeys { it in state.bindings },
                 cadenceMs = b.cadenceMs ?: state.cadenceMs,
                 lastReleaseAt = b.lastReleaseAt ?: state.lastReleaseAt,
             )

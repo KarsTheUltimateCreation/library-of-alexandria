@@ -14,6 +14,8 @@ Since **1.6.7** it works from the providers' own information alone: by default i
 MangaBaka, AniList or any other metadata service** (MangaBaka/AniList remain an optional enhancement).
 
 > Status: early release — current version **1.6.11** ([release notes](https://github.com/KarsTheUltimateCreation/library-of-alexandria/releases)).
+> 1.6.12 (performance and reliability overhaul, described below) is built from `main` and awaiting device validation;
+> it is not published yet.
 > See [Compatibility](docs/COMPATIBILITY.md) for exactly what has and has not been verified on each app.
 
 ## Install

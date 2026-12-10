@@ -17,6 +17,7 @@ import okhttp3.Request
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.util.concurrent.TimeUnit
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
@@ -52,6 +53,50 @@ class LiveIntegrationTest {
         val meta = MetadataResolver(MangaBakaClient(client, json, ua), AniListClient(client, json, ua), cache, log = log)
         agg = Aggregator(registry, meta, cache, client, log = log)
         return agg
+    }
+
+    @Test
+    fun `update feeds and latest titles from the live sites`() = runBlocking {
+        live()
+        val agg = aggregator()
+        val now = System.currentTimeMillis()
+        for (id in listOf("mangapill", "mangadex")) {
+            val adapter = agg.registry[id]!!
+            val page = adapter.updates(1)
+            println("$id feed: ${page?.entries?.size} entries, newest ${page?.entries?.maxOfOrNull { it.updatedAt }?.let { (now - it) / 60_000 }} min ago, " +
+                "oldest ${page?.entries?.minOfOrNull { it.updatedAt }?.let { (now - it) / 3_600_000 }} h ago")
+            assertTrue(page != null && page.entries.size >= 20, "$id: feed entries")
+            assertTrue(page.entries.all { it.updatedAt in now - 30L * 86_400_000..now + 3_600_000 }, "$id: plausible times")
+            assertTrue(page.entries.all { it.seriesId.isNotBlank() })
+        }
+        // The feed's ids are the adapter's series ids: one of them opens.
+        val pill = agg.registry["mangapill"]!!
+        val first = pill.updates(1)!!.entries.first()
+        val chapters = pill.chapters(alexandria.core.model.SourceSeries("mangapill", first.seriesId, ""), listOf("en"))
+        assertTrue(chapters.isNotEmpty(), "feed id ${first.seriesId} lists chapters")
+        // Latest shows series titles, not chapter numbers.
+        val latest = pill.latest(1)
+        println("mangapill latest: ${latest.take(5).map { it.title }}")
+        assertTrue(latest.size >= 20 && latest.none { Regex("""^#\s*\d""").containsMatchIn(it.title) }, latest.take(10).map { it.title }.toString())
+    }
+
+    @Test
+    fun `a library update right after opening reuses every list and leaves the host's chapters alone`() = runBlocking {
+        live()
+        val agg = aggregator()
+        val card = agg.search("one punch man", settings).first { it.title.contains("One", ignoreCase = true) }
+        val opened = agg.update(card.key, null, true, true, settings)
+        val list = opened.chapters!!
+        println("opened ${card.title}: ${list.size} chapters, sources ${opened.state.bindings.keys}, marks ${opened.state.lists.keys}")
+        assertTrue(list.size > 50)
+        assertEquals(opened.state.bindings.filterValues { !it.unverified }.keys, opened.state.lists.keys, "every linked list is marked")
+        val host = list.map { HostChapter(it.url, it.name, it.releases.take(3)) }
+        val t0 = System.currentTimeMillis()
+        val again = agg.update(card.key, opened.state, false, true, settings, hostChapters = host)
+        val ms = System.currentTimeMillis() - t0
+        println("library update: ${ms} ms, chapters returned: ${again.chapters?.size}")
+        assertTrue(again.chapters == null, "unchanged: the host keeps its rows")
+        assertTrue(ms < 5_000, "no list refetched ($ms ms)")
     }
 
     @Test
