@@ -363,7 +363,7 @@ class LibraryScaleBenchmark {
             fun boot(): Triple<Aggregator, CacheManager, CacheManager> {
                 val cache = CacheManager(
                     store, maxPersistedEntries = 250, clock = now,
-                    groupLimits = mapOf("state:" to 400, "idx:" to 2000, "rej:" to 300, "cimg:" to 600, "cover:best:" to 400, "canon:" to 400, "aliases:" to 400, "vid:" to 600, "mk:" to 3000),
+                    groupLimits = mapOf("state:" to 400, "idx:" to 2000, "rej:" to 300, "cimg:" to 600, "cover:best:" to 400, "canon:" to 400, "aliases:" to 400, "vid:" to 600, "mk:" to 3000, "ex:" to 2000),
                 )
                 val lists = CacheManager(listStore, maxPersistedEntries = 48, maxPersistedChars = 150_000, clock = now)
                 val agg = Aggregator(

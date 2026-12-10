@@ -126,6 +126,8 @@ class LibraryOfAlexandria : HttpSource(), ConfigurableSource {
                 "canon:" to 400, "aliases:" to 400, "vid:" to 600,
                 // Compact list marks per series (~200 characters each): incremental library updates without a memo.
                 "mk:" to 3000,
+                // Chapters only one provider lists, served while it is down on hosts that pass no chapters back.
+                "ex:" to 2000,
             ),
         )
         val lists = CacheManager(listStore, maxPersistedEntries = MAX_STORED_LISTS, maxPersistedChars = MAX_STORED_LIST_CHARS)
