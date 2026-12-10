@@ -289,12 +289,18 @@ class LibraryOfAlexandria : HttpSource(), ConfigurableSource {
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val registry = aggregator.registry
-        Settings.build(screen, preferences, registry.all.map { it.id to it.name }) { action ->
+        val s = settings()
+        val tools = Settings.Tools(
+            healthReport = { runCatching { aggregator.healthReport(s) }.getOrDefault("") },
+            exportLinks = { runCatching { aggregator.exportLinks() }.getOrDefault("") },
+            importLinks = { current, text -> aggregator.importLinks(current, text) },
+        )
+        Settings.build(screen, preferences, registry.all.map { it.id to it.name }, tools) { action ->
             when (action) {
                 Settings.Action.CLEAR_METADATA -> { aggregator.cache.clear("meta:"); aggregator.cache.clear("cover:") }
                 Settings.Action.CLEAR_LINKS -> {
                     aggregator.cache.clear("state:"); aggregator.cache.clear("choice:"); aggregator.cache.clear("seriespref:")
-                    aggregator.cache.clear("idx:"); aggregator.cache.clear("rej:")
+                    aggregator.cache.clear("idx:"); aggregator.cache.clear("rej:"); aggregator.cache.clear("lane:")
                     aggregator.clearChapterLists()
                 }
                 Settings.Action.CLEAR_ALL -> {

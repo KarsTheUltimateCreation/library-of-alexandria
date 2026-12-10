@@ -21,6 +21,14 @@ object Settings {
 
     enum class Action { CLEAR_METADATA, CLEAR_LINKS, CLEAR_ALL }
 
+    /** Read-only diagnostics and the link export/import, supplied by the source (they need its aggregator). */
+    class Tools(
+        val healthReport: () -> String,
+        val exportLinks: () -> String,
+        /** Manual-links text with [text]'s links merged in; null when [text] holds none. */
+        val importLinks: (current: String, text: String) -> String?,
+    )
+
     private const val COVER_HQ = "cover_hq"
     private const val QUALITY_LEVEL = "quality_level"
     private const val SPECIALS = "agg_specials"
@@ -45,6 +53,8 @@ object Settings {
     val ADULT_SOURCES = SourcePolicy.EXPLICIT_SOURCES
     private const val DEEP = "src_deep_discovery"
     private const val CACHE_ACTION = "perf_cache_action"
+    private const val LINK_TRANSFER = "src_link_transfer"
+    private const val HEALTH = "diag_health"
 
     // Settings from 1.6.4 and earlier, read once as defaults for the merged choices above.
     private const val OLD_QUALITY = "quality_opt"
@@ -94,8 +104,9 @@ object Settings {
 
     private inline fun <reified E : Enum<E>> enumOr(v: String, def: E): E = runCatching { enumValueOf<E>(v.uppercase()) }.getOrDefault(def)
 
-    fun build(screen: PreferenceScreen, p: SharedPreferences, allSources: List<Pair<String, String>>, onAction: (Action) -> Unit) {
+    fun build(screen: PreferenceScreen, p: SharedPreferences, allSources: List<Pair<String, String>>, tools: Tools, onAction: (Action) -> Unit) {
         val ctx = screen.context
+        var linksPref: EditTextPreference? = null
         val adult = runCatching { p.getBoolean(ADULT, false) }.getOrDefault(false)
         // Explicit providers are not listed while 18+ is off; their saved on/off choices are kept for when it is on.
         val sources = if (adult) allSources else allSources.filter { it.first !in ADULT_SOURCES }
@@ -191,7 +202,7 @@ object Settings {
             false,
         )
         screen.addPreference(
-            EditTextPreference(ctx).apply {
+            EditTextPreference(ctx).also { linksPref = it }.apply {
                 key = LINKS
                 title = "Manual series links"
                 val help = "Link or unlink sources by hand: <series> = <provider>:<id>, <provider>:- ; entries separated by ';'. " +
@@ -205,6 +216,44 @@ object Settings {
                     pref.summary = describe(value?.toString())
                     true
                 }
+            },
+        )
+
+        screen.addPreference(
+            EditTextPreference(ctx).apply {
+                key = LINK_TRANSFER
+                title = "Export / import confirmed links"
+                val exported = tools.exportLinks()
+                summary = if (exported.isBlank()) {
+                    "No confirmed links yet. Paste links exported on another device here to import them."
+                } else {
+                    "${exported.lines().size} series with confirmed links. Open to copy them; paste exported links here to import them " +
+                        "(added to the manual links)."
+                }
+                dialogTitle = title
+                text = exported
+                setOnPreferenceChangeListener { pref, value ->
+                    val merged = tools.importLinks(p.getString(LINKS, "").orEmpty(), value?.toString().orEmpty())
+                    if (merged != null && value?.toString()?.trim() != exported.trim()) {
+                        p.edit().putString(LINKS, merged).apply()
+                        linksPref?.text = merged
+                        pref.summary = "Imported. They are in the manual links above and apply from the next refresh."
+                    }
+                    false // nothing of its own to persist
+                }
+            },
+        )
+
+        screen.addPreference(
+            // Read-only: extensions-lib offers no plain preference with a context, so a dialog that saves nothing.
+            EditTextPreference(ctx).apply {
+                key = HEALTH
+                title = "Provider health"
+                val report = tools.healthReport().ifBlank { "No provider has been used yet." }
+                summary = report
+                dialogTitle = title
+                dialogMessage = report
+                setOnPreferenceChangeListener { _, _ -> false }
             },
         )
 

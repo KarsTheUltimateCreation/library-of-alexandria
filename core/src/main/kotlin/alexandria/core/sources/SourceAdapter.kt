@@ -89,6 +89,9 @@ interface SourceAdapter {
      */
     suspend fun updates(page: Int): alexandria.core.refresh.FeedPage? = null
 
+    /** Whether [updates] is implemented (diagnostics only; a feed may still fail at runtime). */
+    val hasUpdateFeed: Boolean get() = false
+
     /** Cover candidates beyond the search thumbnail (e.g. MangaDex's original uploads). */
     suspend fun covers(series: SourceSeries): List<CoverCandidate> =
         listOfNotNull(series.coverUrl?.let { CoverCandidate(it, id, CoverOrigin.PROVIDER_THUMBNAIL.name, headers = imageHeaders(it)) })

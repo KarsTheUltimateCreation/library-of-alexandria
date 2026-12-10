@@ -129,6 +129,29 @@ Target: Tachimanga **4.16+** (extension lib 1.6 support per its changelog). The 
 | Image loading after the headers (body stalls / breaks off) | Recovered only if images go through the extension client | The host shows its own image error; *retry* in the reader asks again |
 | Preference widgets | Switch / List / MultiSelect / EditText are standard extension widgets | — |
 | `OnPreferenceChangeListener` (clear-cache action) | Unknown | The action may not run; use the app's own "clear data" instead |
+| `getMangaUpdate` receives the entry's existing chapters (1.6.12) | Unknown (Mihon: yes) | Without them an unchanged series' list is rebuilt and returned on every library update (no skip), and a failing provider whose cached list was evicted cannot be rebuilt from them; nothing else changes |
+| Returning no chapter list from `getMangaUpdate` keeps the existing chapters | Expected (Mihon: yes) | Only happens when the host passed its chapters (row above) |
+
+### Device checklist (1.6.12, Tachimanga on iPhone)
+
+The 1.7 overhaul (released as 1.6.12; the version stays on extensions-lib 1.6). Record the Tachimanga and iOS
+versions. Nothing below has been seen on a device yet; the JVM tests and the library simulation cover the logic.
+
+1. **Update in place** – install 1.6.12 over 1.6.11: library entries, read progress and chapter lists are unchanged.
+   Open a series with seasons or per-volume numbering: chapters are in reading order, "Vol. N · Chapter M" where the
+   provider numbers per volume, and the read state of existing chapters is kept.
+2. **Latest** – *Latest* shows series titles, never "#403"-style chapter numbers; two different works with the same
+   name are two entries.
+3. **Library update twice** – run a library update, then another right away: the second finishes much faster and
+   no chapter disappears. After a day, new chapters appear (from MangaPill/MangaDex on the next update; from other
+   providers on their interval).
+4. **Outage** – turn on airplane mode for part of a library update: no chapter is removed.
+5. **Migration** – migrate 20+ entries at once to Library of Alexandria: titles resolve without long stalls; after
+   it ends, open one of them a bit later: its *Sources* report lists more sources than right after migrating is fine.
+6. **Reading with a missing page** – a chapter whose page fails on one source: the same page from another source
+   (or the reader's error), never a different page.
+7. **Settings** – *Provider health* lists providers with a state; *Export / import confirmed links* shows lines like
+   `p:mangapill:… = weebcentral:…`; pasting such a line adds it to *Manual series links*.
 
 ### Device checklist (1.6.10, Tachimanga on iPhone)
 

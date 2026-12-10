@@ -251,7 +251,12 @@ fresh list lacks is kept only if its release memo shows it came solely from unav
 ## 4. Known limitations
 
 - Providers behind Cloudflare challenges or logins are not supported in the aggregation path.
-- Per-series source preferences are expressed as manual links in settings (no custom UI exists).
+- Per-series source preferences are expressed as manual links in settings (no custom UI exists). Confirmed links
+  can be exported and imported there (1.7); per-chapter source choice, alternative cover choice and per-series
+  numbering corrections are not offered: the hosts' extension API has no place for them (a chapter's source is
+  chosen automatically per chapter, with fallback), and a settings-text syntax for them would be error-prone.
+- Provider health is shown as text in the settings (success rate, latency, cooling down / broken); hosts have no
+  diagnostics screen for extensions.
 - Translation accuracy is not assessed.
 - Page-level fallback maps pages between releases by comparing the image sizes around the failed page (1.7,
   `PageAlignment`): an inserted credits page is skipped, but releases whose pages all share one size and whose
