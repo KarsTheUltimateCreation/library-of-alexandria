@@ -23,6 +23,11 @@ data class ListMark(
     @SerialName("x") val hash: Int = 0,
     /** Chapters in it. */
     @SerialName("n") val size: Int = 0,
+    /**
+     * Chapters no other linked provider listed when the series' list was last built (null: not recorded yet). Decides
+     * whether this provider failing can cost chapters on a host that does not pass its chapters back.
+     */
+    @SerialName("e") val exclusive: Int? = null,
 )
 
 /**
@@ -119,6 +124,6 @@ object RefreshPolicy {
         return (unknown + byFreshness(bound, marks, health).take(LEADERS)).toSet()
     }
 
-    fun mark(chapters: List<alexandria.core.model.SourceChapter>, at: Long, head: ChapterNumber?): ListMark =
-        ListMark(at, head?.toString(), chapters.map { it.id }.sorted().hashCode(), chapters.size)
+    fun mark(chapters: List<alexandria.core.model.SourceChapter>, at: Long, head: ChapterNumber?, exclusive: Int? = null): ListMark =
+        ListMark(at, head?.toString(), chapters.map { it.id }.sorted().hashCode(), chapters.size, exclusive)
 }

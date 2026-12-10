@@ -20,11 +20,10 @@ class PageAlignmentTest {
     private fun page(bytes: Long?, w: Int = 1000, h: Int = 1500) = Dims(w, h, bytes)
 
     @Test
-    fun `uniform sizes without file sizes keep the position only as unverified`() {
+    fun `uniform sizes without file sizes give no substitute even at the same count`() {
         val p = sizes.map { page(null) }
         val a = sizes.map { page(null, 800, 1200) }
-        assertEquals(PageAlignment.Decision(5, Evidence.UNVERIFIED), decide(5, p, a))
-        // Different counts and nothing to align by: no substitute.
+        assertNull(decide(5, p, a))
         assertNull(decide(5, p, a + page(null, 800, 1200)))
     }
 
@@ -66,10 +65,10 @@ class PageAlignmentTest {
     }
 
     @Test
-    fun `nothing measurable keeps the position only at the same count`() {
+    fun `nothing measurable gives no substitute`() {
         val p = List(6) { null }
-        assertEquals(PageAlignment.Decision(2, Evidence.UNVERIFIED), decide(2, p, List(6) { page(null) }))
-        assertNull(decide(2, p, List(7) { page(null) }))
+        assertNull(decide(2, p, List(6) { page(null) }))
+        assertNull(decide(2, List(6) { page(null) }, List(6) { null }))
     }
 
     @Test
@@ -77,6 +76,6 @@ class PageAlignmentTest {
         // Sizes barely vary: a shifted release at the same count cannot be told apart (documented limitation).
         val p = List(10) { page(300_000L + it) }
         val a = List(10) { page(200_000L + it, 800, 1200) }
-        assertEquals(Evidence.UNVERIFIED, decide(5, p, a)?.evidence)
+        assertNull(decide(5, p, a))
     }
 }

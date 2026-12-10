@@ -61,6 +61,10 @@ class ImageRecoveryTest {
         }
     }
 
+    /** The same neighbouring files on both releases (a re-hosted scan): evidence that page 1 is page 1 on both. */
+    private fun sameNeighbours(): Map<String, () -> MockResponse> =
+        listOf("/alpha/0.jpg", "/alpha/2.jpg", "/beta/0.jpg", "/beta/2.jpg").associateWith { p -> { png(800, 1200, p.substringAfterLast("/")) } }
+
     private fun png(w: Int, h: Int, tag: String = ""): MockResponse = MockResponse.Builder().code(200).addHeader("Content-Type", "image/png")
         .body(okio.Buffer().write(pngBytes(w, h)).writeUtf8(tag)).build()
 
@@ -72,7 +76,7 @@ class ImageRecoveryTest {
                 mapOf(
                     "/alpha/1.jpg" to { MockResponse.Builder().code(200).addHeader("Content-Type", "image/jpeg").body("y".repeat(128 * 1024)).onResponseBody(SocketEffect.ShutdownConnection).build() },
                     "/beta/1.jpg" to { MockResponse.Builder().code(200).addHeader("Content-Type", "image/jpeg").body("BETA-PAGE-1").build() },
-                ),
+                ) + sameNeighbours(),
             )
             server.start()
             val (client, url) = setup(server)
@@ -89,7 +93,7 @@ class ImageRecoveryTest {
                 mapOf(
                     "/alpha/1.jpg" to { MockResponse.Builder().code(200).addHeader("Content-Type", "application/octet-stream").body("<!DOCTYPE html><html>challenge</html>").build() },
                     "/beta/1.jpg" to { MockResponse.Builder().code(200).addHeader("Content-Type", "image/webp").body("BETA").build() },
-                ),
+                ) + sameNeighbours(),
             )
             server.start()
             val (client, url) = setup(server)
@@ -132,7 +136,7 @@ class ImageRecoveryTest {
     }
 
     @Test
-    fun `uniform page sizes keep the same position when the counts match`() {
+    fun `uniform page sizes are not substituted even when the counts match`() {
         MockWebServer().use { server ->
             routes(
                 server,
@@ -143,7 +147,8 @@ class ImageRecoveryTest {
             )
             server.start()
             val (client, url) = setup(server)
-            assertTrue(client.newCall(Request.Builder().url(url).build()).execute().use { it.body.string() }.endsWith("SAME"))
+            // Equal counts and uniform sizes say nothing about order: the failed page stays failed.
+            assertFailsWith<java.io.IOException> { client.newCall(Request.Builder().url(url).build()).execute().use { it.body.string() } }
         }
     }
 

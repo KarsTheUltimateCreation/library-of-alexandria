@@ -21,15 +21,14 @@ import kotlin.math.abs
  *    the alternative shows the same pattern at this offset.
  *  - [Evidence.BYTE_PROFILE]: page sizes vary across the neighbours (busy and quiet pages), and the alternative's file
  *    sizes follow them at this offset within [BYTE_AGREE] (re-encoding scales sizes roughly uniformly).
- *  - [Evidence.UNVERIFIED]: only uniform sizes were seen. They say nothing about order.
+ *  - [Evidence.UNVERIFIED]: only uniform sizes were seen. They say nothing about order, so they never justify a
+ *    substitute on their own.
  *
  * Decision: the strongest offset is used when it is the only one at its strength (also when the page counts differ:
  * an extra credits page is skipped). Several offsets tied at the top: the same index when it is among them and the
- * counts match, else nothing. With nothing better than [Evidence.UNVERIFIED] (or nothing measurable), the same index is
- * used only when the counts match. That last case is not verified: a release with the same page count but a shifted
- * order could show a wrong page. It is reported as [Evidence.UNVERIFIED] so callers can say so.
- * No offset survives the comparison: no substitute (showing another page silently is worse than an error the user
- * can retry).
+ * counts match, else nothing. Nothing better than [Evidence.UNVERIFIED], nothing measurable (the primary's images are
+ * unreachable), or no offset surviving the comparison: **no substitute**, whatever the page counts. Equal counts do
+ * not prove equal order, and a failed page the user can retry is better than another page shown silently.
  */
 object PageAlignment {
     data class Dims(val width: Int, val height: Int, val bytes: Long? = null) {
@@ -81,7 +80,7 @@ object PageAlignment {
         val neighbours = (-MAX_SHIFT..MAX_SHIFT).map { index + it }.filter { it != index && it in 0 until primarySize }
         // Probed together: these are small ranged requests to image hosts, and the reader is waiting.
         val measured = neighbours.map { n -> async { primary(n)?.takeIf { it.width > 0 && it.height > 0 }?.let { n to it } } }.awaitAll().filterNotNull()
-        if (measured.isEmpty()) return@coroutineScope if (sameCount) Decision(index, Evidence.UNVERIFIED) else null
+        if (measured.isEmpty()) return@coroutineScope null
         val offsets = (-MAX_SHIFT..MAX_SHIFT).filter { index + it in 0 until altSize }
         val altIndices = offsets.flatMap { d -> measured.map { it.first + d } }.filter { it in 0 until altSize }.toSet()
         val altDims = altIndices.map { i -> async { i to alt(i)?.takeIf { it.width > 0 && it.height > 0 } } }.awaitAll().toMap()
@@ -118,16 +117,12 @@ object PageAlignment {
                 else -> Evidence.UNVERIFIED
             }
         }
-        if (strength.isEmpty()) {
-            // Nothing measurable on the alternative around the page: as good as no evidence. Otherwise every offset
-            // conflicted: the releases do not list the same images there.
-            val nothingMeasured = measured.all { (n, _) -> offsets.all { d -> altDims[n + d] == null } }
-            return@coroutineScope if (sameCount && nothingMeasured) Decision(index, Evidence.UNVERIFIED) else null
-        }
+        // Nothing measurable on the alternative, or every offset conflicted: no evidence for any page.
+        if (strength.isEmpty()) return@coroutineScope null
         val best = strength.values.min() // enum order: strongest first
         val top = strength.filterValues { it == best }.keys
         when {
-            best == Evidence.UNVERIFIED -> if (sameCount && 0 in top) Decision(index, Evidence.UNVERIFIED) else null
+            best == Evidence.UNVERIFIED -> null
             top.size == 1 -> Decision(index + top.single(), best)
             0 in top && sameCount -> Decision(index, best)
             else -> null

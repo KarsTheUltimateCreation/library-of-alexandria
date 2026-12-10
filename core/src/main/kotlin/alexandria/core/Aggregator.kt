@@ -139,6 +139,33 @@ internal data class MarkRecord(
     @kotlinx.serialization.SerialName("r") val lastReleaseAt: Long? = null,
 )
 
+/** A chapter only one provider lists, kept so it can be served while that provider is unavailable ([ExclusiveRecord]). */
+@Serializable
+internal data class KeptChapter(
+    @kotlinx.serialization.SerialName("i") val id: String,
+    @kotlinx.serialization.SerialName("l") val label: String,
+    /** Canonical chapter key ("en:c:12"): the host-visible URL is rebuilt from it, so the chapter keeps its identity. */
+    @kotlinx.serialization.SerialName("k") val key: String,
+    @kotlinx.serialization.SerialName("t") val uploadedAt: Long? = null,
+)
+
+/**
+ * Per linked provider (sourceId -> provider series id and chapters): the chapters no other linked provider lists, as of
+ * the last build, for hosts that do not pass their chapters back to `getMangaUpdate` ("ex:", own cache budget). When the
+ * provider then fails and its list is not cached, these are served instead, so the host is not handed a list without
+ * them (it would delete them). Kept only up to [Aggregator.EXCLUSIVE_KEEP] chapters per provider.
+ */
+@Serializable
+internal data class ExclusiveRecord(@kotlinx.serialization.SerialName("p") val lists: Map<String, Pair<String, List<KeptChapter>>>)
+
+/**
+ * A chapter list was not returned because a linked provider that is the only source of some of the series' chapters
+ * is unavailable, and the host did not pass the chapters it has: returning a list without them would make the host
+ * delete them. Hosts keep an entry's chapters unchanged when its update fails; the next update tries again.
+ */
+class ChaptersWithheldException(val sources: Set<String>) :
+    java.io.IOException("Chapter list not updated: ${sources.joinToString()} unavailable (the chapters only it lists are kept until it answers again)")
+
 /** One search/browse result. [hit] is the provider entry it was built from (for local filtering), when there is one. */
 data class SeriesCard(val key: SeriesKey, val title: String, val coverUrl: String?, val hit: SourceSeries? = null)
 
@@ -658,6 +685,7 @@ class Aggregator(
         // A chapters-only refresh of an entry whose list this extension built (the host has its chapters): the host
         // either passed the memo back or does not keep memos.
         if (!fetchDetails && fetchChapters && deliver && hostChapters.isNotEmpty()) hostKeepsMemo = knownState != null
+        if (hostChapters.isNotEmpty()) hostPassesChapters = true
         if (libraryUpdate && currentCoroutineContext()[RequestPriority] == null) {
             return withContext(RequestPriority.BULK) { update(key, knownState, fetchDetails, fetchChapters, settings, intent, titleHint, recovered, hostChapters, deliver) }
         }
@@ -915,6 +943,15 @@ class Aggregator(
             saveState(state)
             // Same inputs as the list the host has (every list unchanged): it keeps its chapters, no rewrite of each row.
             if (libraryUpdate && complete && hostChapters.isNotEmpty() && previous != null && previous == state.builtWith) entries = null
+            if (deliver && !gallery) saveExclusive(key, state, b)
+            // A host that did not pass its chapters would delete the ones only a missing provider lists: no list at all.
+            if (deliver && intent == Refresh.EXPLICIT && entries != null && hostChapters.isEmpty() && hostPassesChapters != true) {
+                val risky = (b.unavailable + b.late).filter { sid -> unkept(key, state, sid) && state.lists[sid]?.let { clock() - it.at < OUTAGE_RETENTION_MS } == true }
+                if (risky.isNotEmpty()) {
+                    log("${key.value}: chapter list withheld while ${risky.joinToString()} is unavailable (the host passed no chapters to keep)")
+                    throw ChaptersWithheldException(risky.toSet())
+                }
+            }
         }
         val details = buildDetails(key, state, cover, built?.report, settings, titleHint)
         // Sources not waited for are missing from this list only: hosts keep the chapters they have, as for a failure.
@@ -999,6 +1036,8 @@ class Aggregator(
         val late: Set<String> = emptySet(),
         /** New list marks for the series' state ([SeriesState.lists]). */
         val marks: Map<String, ListMark> = emptyMap(),
+        /** Per provider with a list now: the chapters only it lists (see [ExclusiveRecord]). */
+        val exclusive: Map<String, List<CanonicalChapter>> = emptyMap(),
         val cadenceMs: Long? = null,
         val lastReleaseAt: Long? = null,
     )
@@ -1083,7 +1122,7 @@ class Aggregator(
             val adapter = registry[sid] ?: return emptyList()
             val cacheKey = listKey(sid, b.series.id)
             // A library update's plan: this list is current (update feed, or its interval has not elapsed).
-            if (sid in reuse) (storedList(cacheKey, Long.MAX_VALUE) ?: fromHost(host, sid, b.series.id))?.let { return it }
+            if (sid in reuse) (storedList(cacheKey, Long.MAX_VALUE) ?: fromHost(host, sid, b.series.id) ?: keptExclusive(key, sid, b.series.id, host))?.let { return it }
             // Fresh enough for this kind of request: no network call at all.
             storedList(cacheKey, freshFor(sid))?.let { return it }
             // A library update does not queue behind a provider that is already saturated: its last list serves
@@ -1116,7 +1155,7 @@ class Aggregator(
                 return if (kept.missing == null) fresh else kept.toChapters()
             }
             // Failed (or suddenly empty): keep the last known chapters so the list does not shrink.
-            return storedList(cacheKey, Long.MAX_VALUE) ?: fromHost(host, sid, b.series.id)
+            return storedList(cacheKey, Long.MAX_VALUE) ?: fromHost(host, sid, b.series.id) ?: keptExclusive(key, sid, b.series.id, host)
         }
 
         val results: Map<String, List<SourceChapter>?>
@@ -1132,8 +1171,11 @@ class Aggregator(
             val done = Channel<String>(Channel.UNLIMITED)
             jobs.forEach { (sid, d) -> d.invokeOnCompletion { done.trySend(sid) } }
             val finished = HashSet<String>()
+            // Without the host's chapters, a provider whose own chapters are not kept (see [ExclusiveRecord]) must answer:
+            // leaving it behind would hand the host a list without them. It is waited for (its own timeout applies).
+            val required = if (host.isEmpty() && hostPassesChapters != true) jobs.keys.filter { sid -> unkept(key, state, sid) }.toSet() else emptySet()
             try {
-                while (finished.size < jobs.size && !((anchor == null || anchor in finished) && finished.size >= minOf(2, jobs.size))) finished += done.receive()
+                while (finished.size < jobs.size && !((anchor == null || anchor in finished) && finished.size >= minOf(2, jobs.size) && finished.containsAll(required))) finished += done.receive()
                 if (finished.size < jobs.size) withTimeoutOrNull(STRAGGLER_GRACE_MS) { while (finished.size < jobs.size) finished += done.receive() }
             } catch (e: CancellationException) {
                 throw e // the lists still running are cached when they finish
@@ -1142,7 +1184,7 @@ class Aggregator(
                 if (d.isCompleted) d.getCompleted() else {
                     late += sid
                     val seriesId = bound.getValue(sid).series.id
-                    storedList(listKey(sid, seriesId), Long.MAX_VALUE) ?: fromHost(host, sid, seriesId)
+                    storedList(listKey(sid, seriesId), Long.MAX_VALUE) ?: fromHost(host, sid, seriesId) ?: keptExclusive(key, sid, seriesId, host)
                 }
             }
             if (late.isNotEmpty()) log("${key.value}: not waiting for ${late.joinToString()} (still answering; kept for the next refresh)")
@@ -1185,15 +1227,19 @@ class Aggregator(
             val n = c.effectiveNumber ?: return@forEach
             c.sources.forEach { sid -> if (heads[sid]?.let { it < n } != false) heads[sid] = n }
         }
+        // Chapters only one provider lists (only among providers that answered or had a known list).
+        val exclusive = lists.keys.associateWith { mutableListOf<CanonicalChapter>() }
+        result.chapters.forEach { c -> c.releases.map { it.sourceId }.distinct().singleOrNull()?.let { exclusive[it]?.add(c) } }
         val marks = lists.mapNotNull { (sid, list) ->
+            val only = exclusive[sid]?.size ?: 0
             when {
-                fetchedNow[sid] == true -> sid to RefreshPolicy.mark(list, now, heads[sid])
-                sid in reuse -> state.lists[sid]?.let { m -> sid to m.copy(at = maxOf(m.at, reuse.getValue(sid))) }
-                else -> null
+                fetchedNow[sid] == true -> sid to RefreshPolicy.mark(list, now, heads[sid], only)
+                sid in reuse -> state.lists[sid]?.let { m -> sid to m.copy(at = maxOf(m.at, reuse.getValue(sid)), exclusive = only) }
+                else -> state.lists[sid]?.let { m -> sid to m.copy(exclusive = only) }
             }
         }.toMap()
         val (cadence, lastRelease) = RefreshPolicy.cadence(chapters)
-        Built(entries, report, chapters, unavailable.toSet(), lists.keys, late.filter { it !in lists }.toSet(), marks, cadence, lastRelease)
+        Built(entries, report, chapters, unavailable.toSet(), lists.keys, late.filter { it !in lists }.toSet(), marks, exclusive, cadence, lastRelease)
     }
 
     private fun listKey(sourceId: String, seriesId: String) = "chl:$sourceId:$seriesId"
@@ -2069,6 +2115,62 @@ class Aggregator(
      */
     @Volatile private var hostKeepsMemo: Boolean? = null
 
+    /**
+     * Whether this host passes an entry's chapters back to `getMangaUpdate` (Mihon does): then an empty list means the
+     * entry has none, and the host's own rows serve as retention ([fromHost], [ChapterRetention]). Null: not seen yet in
+     * this process, treated as "no" (the safe side).
+     */
+    @Volatile private var hostPassesChapters: Boolean? = null
+
+    private fun exclusiveRecord(key: SeriesKey): ExclusiveRecord? =
+        cache.get(EXCLUSIVE_PREFIX + key.value, ExclusiveRecord.serializer(), Long.MAX_VALUE)
+
+    /**
+     * [sid] lists chapters no other provider does and they are not kept ([ExclusiveRecord]): its failing can cost them.
+     * A provider never seen in a delivered list (no mark) cannot: the host never received its chapters.
+     */
+    private fun unkept(key: SeriesKey, state: SeriesState, sid: String): Boolean {
+        val mark = state.lists[sid] ?: return false
+        val only = mark.exclusive ?: return true // recorded before 1.6.12's pass: unknown
+        if (only == 0) return false
+        val seriesId = state.bindings[sid]?.series?.id ?: return true
+        val kept = exclusiveRecord(key)?.lists?.get(sid)?.takeIf { it.first == seriesId }?.second
+        return kept == null || kept.size < only
+    }
+
+    /** The kept chapters only [sid] listed, as its list while it is unavailable (none when the host passed chapters). */
+    private fun keptExclusive(key: SeriesKey, sid: String, seriesId: String, host: List<HostChapter>): List<SourceChapter>? {
+        if (host.isNotEmpty()) return null
+        val kept = exclusiveRecord(key)?.lists?.get(sid)?.takeIf { it.first == seriesId }?.second?.takeIf { it.isNotEmpty() } ?: return null
+        log("${key.value}: serving ${kept.size} kept chapter(s) of $sid while it is unavailable")
+        return kept.map { c -> SourceChapter(sid, seriesId, c.id, c.label, language = c.key.substringBefore(':'), uploadedAt = c.uploadedAt, canonicalKey = c.key) }
+    }
+
+    private fun saveExclusive(key: SeriesKey, state: SeriesState, built: Built) {
+        if (hostPassesChapters == true) return
+        val old = exclusiveRecord(key)?.lists.orEmpty()
+        val next = HashMap<String, Pair<String, List<KeptChapter>>>()
+        for ((sid, b) in state.bindings) {
+            if (b.unverified) continue
+            val only = built.exclusive[sid]
+            if (only == null) {
+                // No list this time (unavailable): what was kept stays.
+                old[sid]?.takeIf { it.first == b.series.id }?.let { next[sid] = it }
+                continue
+            }
+            if (only.isEmpty() || only.size > EXCLUSIVE_KEEP) continue
+            next[sid] = b.series.id to only.mapNotNull { c ->
+                val r = c.releases.firstOrNull { it.sourceId == sid } ?: return@mapNotNull null
+                KeptChapter(r.chapterId, r.label, c.key, r.uploadedAt)
+            }
+        }
+        val k = EXCLUSIVE_PREFIX + key.value
+        when {
+            next.isEmpty() && old.isNotEmpty() -> cache.remove(k)
+            next.isNotEmpty() && next != old -> cache.put(k, ExclusiveRecord.serializer(), ExclusiveRecord(next))
+        }
+    }
+
     private fun saveMarks(state: SeriesState) {
         if (state.lists.isEmpty() || hostKeepsMemo != false) return
         val record = MarkRecord(
@@ -2256,6 +2358,13 @@ class Aggregator(
         const val LANE_PREFIX = "lane:"
         const val LANE_MISS_PREFIX = "lanem:"
         const val MARKS_PREFIX = "mk:"
+        const val EXCLUSIVE_PREFIX = "ex:"
+
+        /** Most chapters kept per provider for [ExclusiveRecord] (beyond: an outage withholds the list instead). */
+        const val EXCLUSIVE_KEEP = 40
+
+        /** How long a missing provider's chapters are protected on a host that passes none (from its last known list). */
+        const val OUTAGE_RETENTION_MS = 7 * CacheManager.DAY
         val LANE_MISS_SERIALIZER = kotlinx.serialization.builtins.MapSerializer(String.serializer(), Long.serializer())
         val LANE_SERIALIZER = kotlinx.serialization.builtins.MapSerializer(String.serializer(), Binding.serializer())
         const val LANE_POLL_MS = 2_000L

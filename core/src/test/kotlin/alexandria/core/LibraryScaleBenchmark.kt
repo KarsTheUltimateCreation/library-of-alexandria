@@ -490,6 +490,7 @@ class LibraryScaleBenchmark {
                     val reading = readers(readerCount, 4_000, 12) { done }
                     val refreshStart = testScheduler.currentTime
                     var lost = 0
+                    var withheld = 0
                     var missingFresh = 0
                     var missingLinked = 0
                     var missingLinked12h = 0
@@ -504,20 +505,21 @@ class LibraryScaleBenchmark {
                         val before = chapterNumbers(e)
                         val at = now()
                         val passed = if (HOST_CHAPTERS) e.chapters else emptyList()
-                        val update = agg.update(e.key, e.memo.takeIf { HOST_MEMO }, fetchDetails = false, fetchChapters = true, s, Refresh.EXPLICIT, titleHint = e.title,
+                        // A failed entry update leaves the host's chapters as they are (a withheld list, see ChaptersWithheldException).
+                        val update = try { agg.update(e.key, e.memo.takeIf { HOST_MEMO }, fetchDetails = false, fetchChapters = true, s, Refresh.EXPLICIT, titleHint = e.title,
                             recovered = passed.flatMap { it.releases }.groupBy { it.sourceId }.mapValues { (_, rs) -> rs.first().seriesId },
-                            hostChapters = passed.map { alexandria.core.HostChapter(it.url, null, it.releases) })
-                        record(e, update)
+                            hostChapters = passed.map { alexandria.core.HostChapter(it.url, null, it.releases) }) } catch (x: ChaptersWithheldException) { withheld++; null }
+                        if (update != null) record(e, update)
                         val after = chapterNumbers(e)
                         val truth = sr.truth(at)
                         lost += (before intersect truth).count { it !in after }
                         // Chapters that were already out for over an hour somewhere but are not listed yet.
                         val miss = sr.truth(at - HOUR).filter { it !in after }
                         missingFresh += miss.size
-                        val wrongLink = update.state.bindings.values.any { !it.unverified && it.series.id != "w${sr.index}" }
+                        val wrongLink = (update?.state ?: e.memo!!).bindings.values.any { !it.unverified && it.series.id != "w${sr.index}" }
                         if (wrongLink) missingWrong += miss.size
                         // Out for over an hour on a provider this series is linked to, yet not listed: a refresh miss.
-                        val linked = update.state.bindings.filterValues { !it.unverified }.keys.filter { it in sr.carriers }
+                        val linked = (update?.state ?: e.memo!!).bindings.filterValues { !it.unverified }.keys.filter { it in sr.carriers }
                         for (n in 1..sr.releases.size) {
                             if (n in after) continue
                             val seen = sr.firstSeen(n, linked) ?: continue
@@ -530,7 +532,7 @@ class LibraryScaleBenchmark {
                         (after - before).forEach { n -> sr.firstSeen(n, linked)?.let { if (it > start) newDelays += at - it } }
                         if (miss.isNotEmpty() && System.getenv("LOA_SCALE_DEBUG") == "1" && missingFresh < 40) {
                             println("DEBUG ${sr.index} ${sr.title} carriers=${sr.carriers} lag=${sr.lag} gaps=${sr.gaps} missing=$miss of ${sr.releases.size} " +
-                                "bindings=${update.state.bindings.mapValues { it.value.series.id + (if (it.value.unverified) "?" else "") }} spares=${update.state.spares.keys} misses=${update.state.misses.keys} unavailable=${update.unavailableSources} key=${e.key.value}")
+                                "bindings=${update?.state?.bindings?.mapValues { it.value.series.id + (if (it.value.unverified) "?" else "") }} spares=${update?.state?.spares?.keys} misses=${update?.state?.misses?.keys} unavailable=${update?.unavailableSources} key=${e.key.value}")
                         }
                         completeChapters += truth.count { it in after }
                         truthChapters += truth.size
@@ -545,6 +547,7 @@ class LibraryScaleBenchmark {
                     p.extra["refreshMs"] = refreshMs
                     p.extra["perSeriesMs"] = refreshMs / host.size.coerceAtLeast(1)
                     p.extra["lostChapters"] = lost
+                    p.extra["withheld"] = withheld
                     p.extra["missingOlderThan1h"] = missingFresh
                     p.extra["missingOnLinked"] = missingLinked
                     p.extra["missingOnLinkedOver12h"] = missingLinked12h
