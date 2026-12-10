@@ -134,12 +134,12 @@ Target: Tachimanga **4.16+** (extension lib 1.6 support per its changelog). The 
 | Request priority (reading before library updates) | Host-independent | Reading requests go first in every provider's rate limiter and connection slots. Library updates are recognised as chapters-only refreshes carrying the memo; without a memo they run at normal priority (still behind reading) |
 | Returning no chapter list from `getMangaUpdate` keeps the existing chapters | Expected (Mihon: yes) | Only happens when the host passed its chapters (row above) |
 
-### Device checklist (1.6.12, Tachimanga on iPhone)
+### Device checklist (1.6.13, Tachimanga on iPhone)
 
-The 1.7 overhaul (released as 1.6.12; the version stays on extensions-lib 1.6). Record the Tachimanga and iOS
+The 1.7 overhaul (released as 1.6.13 after the 1.6.12 validation build; the version stays on extensions-lib 1.6). Record the Tachimanga and iOS
 versions. Nothing below has been seen on a device yet; the JVM tests and the library simulation cover the logic.
 
-1. **Update in place** – install 1.6.12 over 1.6.11: library entries, read progress and chapter lists are unchanged.
+1. **Update in place** – install 1.6.13 over 1.6.11: library entries, read progress and chapter lists are unchanged.
    Open a series with seasons or per-volume numbering: chapters are in reading order, "Vol. N · Chapter M" where the
    provider numbers per volume, and the read state of existing chapters is kept.
 2. **Latest** – *Latest* shows series titles, never "#403"-style chapter numbers; two different works with the same
