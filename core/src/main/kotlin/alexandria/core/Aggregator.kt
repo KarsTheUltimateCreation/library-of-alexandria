@@ -687,19 +687,22 @@ class Aggregator(
         prefetch?.let { p ->
             val anchorSid = (key as? SeriesKey.Provider)?.sourceId
             (key as? SeriesKey.Provider)?.let { p.start(it.sourceId, SourceSeries(it.sourceId, it.seriesId, ""), withDetails = true) }
-            loadState(key, knownState).bindings.forEach { (sid, b) -> p.start(sid, b.series, withDetails = b.unverified || sid == anchorSid) }
+            loadState(key, knownState).bindings.forEach { (sid, b) ->
+                if (!(b.unverified && queued(sid, b.series))) p.start(sid, b.series, withDetails = b.unverified || sid == anchorSid)
+            }
         }
         // Opened right after a search: its background completion may be about to add this result's other sources.
         if (fetchDetails) sessionWork[key.value]?.let { job -> timed("update.sessionJoin") { withTimeoutOrNull(SESSION_JOIN_MS) { job.join() } } }
         var state = absorbAliases(key, recoverBindings(loadState(key, knownState), recovered, titleHint))
         // Links the background lane made since the last update (kept apart from the state, which may have been evicted).
         cache.get(LANE_PREFIX + key.value, LANE_SERIALIZER, Long.MAX_VALUE)?.let { lane ->
-            val fresh = lane.filterKeys { sid -> sid !in state.bindings && state.rejected[sid] != lane.getValue(sid).series.id }
+            val fresh = lane.filterKeys { sid -> state.bindings[sid]?.unverified != false && state.rejected[sid] != lane.getValue(sid).series.id }
             if (fresh.isNotEmpty()) state = state.copy(bindings = state.bindings + fresh, deferred = state.deferred - fresh.keys)
             cache.remove(LANE_PREFIX + key.value)
         }
         prefetch?.let { p ->
             state.bindings.forEach { (sid, b) ->
+                if (b.unverified && queued(sid, b.series)) return@forEach // left for the next update (see resolveBindings)
                 p.start(sid, b.series, withDetails = b.unverified || sid == (key as? SeriesKey.Provider)?.sourceId)
                 // Links to verify: their details are asked now, with the entry source's own, not after it (the same
                 // request linking makes; it joins this one).
@@ -738,6 +741,10 @@ class Aggregator(
         }
         saveState(state)
         reference = merged(state)?.metadata ?: reference
+        // Links left unverified behind a busy provider's queue (see resolveBindings): verified when it is idle.
+        if (!background && reference != null && state.bindings.any { (sid, b) -> b.unverified && sid in enabledNow && registry[sid]?.role != ProviderRole.GALLERY }) {
+            scheduleDiscovery(key, reference, settings, wide = false, state, verifyOnly = true)
+        }
 
         // 2b. A library update whose plan reuses every list (update feeds, adaptive intervals) and whose inputs are those
         //     the host's list was built from: the host keeps its chapters; nothing is fetched or rebuilt. Only when the
@@ -1264,7 +1271,12 @@ class Aggregator(
         // Links pre-made from search results are title-only. Verify them with provider details (year, authors,
         // tracker ids, alt titles) before trusting them, exactly like a normal match.
         // Gallery copies were grouped by exact title in search; galleries carry no ids or years to verify against.
-        val unverified = state.bindings.filter { (sid, b) -> b.unverified && sid in enabled && registry[sid] != null && registry[sid]?.role != ProviderRole.GALLERY }
+        // A link whose provider has a long queue (a bulk migration is using it) and nothing cached stays a hint: verifying
+        // it now would hold this series up behind the queue. The series' next update verifies it (verification runs
+        // even when no search does). A single series opened by the user meets no such queue.
+        val unverified = state.bindings.filter { (sid, b) ->
+            b.unverified && sid in enabled && registry[sid] != null && registry[sid]?.role != ProviderRole.GALLERY && (background || !queued(sid, b.series))
+        }
         val verified = coroutineScope {
             unverified.map { (sid, b) -> async { Triple(sid, b, cachedDetails(registry[sid]!!, b.series, settings)) } }.awaitAll()
         }
@@ -1379,8 +1391,12 @@ class Aggregator(
 
     private fun backlog(sourceId: String): Long = backlogProbe(sourceId)
 
-    /** No request queued and at least one rate-limit token free (unknown limiter: idle). */
-    private fun idle(sourceId: String): Boolean = backlogProbe(sourceId) == 0L && (tokensProbe(sourceId) ?: 1.0) >= 1.0
+    /** Details of [series] are not known and [sourceId]'s queue is long: asking now means waiting behind it. */
+    private fun queued(sourceId: String, series: SourceSeries): Boolean =
+        backlog(sourceId) >= BUSY_MS && detailsHits[sourceId + "|" + series.id] == null
+
+    /** No request queued and a token to spare beyond the next one (unknown limiter: idle): background work may go. */
+    private fun idle(sourceId: String): Boolean = backlogProbe(sourceId) == 0L && (tokensProbe(sourceId) ?: IDLE_TOKENS) >= IDLE_TOKENS
 
     /** Shared per-provider budget for searches made by library updates; never waits. */
     private val discoveryBudget = ConcurrentHashMap<String, RateLimiter>()
@@ -1647,23 +1663,31 @@ class Aggregator(
      * serialized with the series' updates; the same per-provider discovery budget as before. New links are used from
      * the series' next update (their chapters are fetched then).
      */
-    private fun scheduleDiscovery(key: SeriesKey, reference: SeriesMetadata, settings: AggregatorSettings, wide: Boolean, known: SeriesState) {
+    private fun scheduleDiscovery(
+        key: SeriesKey,
+        reference: SeriesMetadata,
+        settings: AggregatorSettings,
+        wide: Boolean,
+        known: SeriesState,
+        verifyOnly: Boolean = false,
+    ) {
         if (!discoveryQueued.add(key.value)) return
         coverScope.launch {
             try {
                 discoveryGate.withPermit {
+                    // Background priority: wait (without holding the series) until the providers involved are idle, so
+                    // this never delays a library update, an open or reading that uses them.
+                    val waitFor = if (verifyOnly) known.bindings.filterValues { it.unverified }.keys else known.deferred
+                    waitFor.forEach { sid -> withTimeoutOrNull(LANE_WAIT_MS) { while (!idle(sid)) delay(LANE_POLL_MS) } }
                     seriesLocks[Math.floorMod(key.value.hashCode(), seriesLocks.size)].withLock {
                         val state = loadState(key, known)
                         if (state.bindings.isEmpty()) return@withLock
-                        // Nobody waits for this: a deferred provider's queue (a library update using it) may drain first.
-                        // Background priority: it waits until the provider is idle (no queue, a token free), so it never
-                        // delays a library update or reading that uses the same provider.
-                        state.deferred.forEach { sid -> withTimeoutOrNull(LANE_WAIT_MS) { while (!idle(sid)) delay(LANE_POLL_MS) } }
                         // Only the providers owed a search, unless coverage asks for a wider one.
                         val only = if (wide) null else state.deferred
-                        val wider = resolveBindings(key, reference, state, settings, deep = true, background = true, only = only)
+                        val wider = resolveBindings(key, reference, state, settings, deep = true, background = true, search = !verifyOnly, only = only)
                             .let { if (wide) it.copy(wideAt = clock()) else it }
-                        val added = wider.bindings.keys - state.bindings.keys
+                        // New links, and hints verified now.
+                        val added = wider.bindings.filter { (sid, b) -> !b.unverified && state.bindings[sid]?.unverified != false }.keys
                         saveState(wider)
                         if (added.isNotEmpty()) {
                             // Also kept apart, small: a large library's next update may come after this state was evicted.
@@ -2037,6 +2061,7 @@ class Aggregator(
         const val DISCOVERY_JOBS = 1
         const val INLINE_DISCOVERY_BELOW = 2
         const val LANE_WAIT_MS = 120_000L
+        const val IDLE_TOKENS = 2.0
         const val LANE_PREFIX = "lane:"
         val LANE_SERIALIZER = kotlinx.serialization.builtins.MapSerializer(String.serializer(), Binding.serializer())
         const val LANE_POLL_MS = 2_000L
