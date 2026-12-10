@@ -258,7 +258,7 @@ class LibraryScaleBenchmark {
     @Test
     fun `library scale simulation`() {
         assumeTrue("set LOA_SCALE=1", System.getenv("LOA_SCALE") == "1")
-        val sizes = System.getenv("LOA_SCALE_SIZES")?.split(',')?.mapNotNull { it.trim().toIntOrNull() } ?: listOf(100, 500, 1000, 2000)
+        val sizes = System.getenv("LOA_SCALE_SIZES")?.takeIf { it.isNotBlank() }?.split(',')?.mapNotNull { it.trim().toIntOrNull() } ?: listOf(100, 500, 1000, 2000)
         val results = sizes.map { run(it) }
         val out = "[\n" + results.joinToString(",\n") + "\n]\n"
         println(out)
