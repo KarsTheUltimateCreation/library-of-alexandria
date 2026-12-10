@@ -65,3 +65,11 @@ echo "sdk.dir=/path/to/android/sdk" > local.properties   # needs platforms;andro
 LOA_LIVE=1 ./gradlew :core:test --tests '*Live*'         # live tests against real sites
 ./gradlew :extension:assembleRelease                     # APK + JAR (debug-signed without signingkey.jks)
 ```
+
+## Signed test build (not published)
+
+Run the *Release* workflow manually (Actions → Release → Run workflow, or
+`gh workflow run release.yml --ref main`) with **publish** left unticked: it runs the tests, builds the APK and JAR
+with the release key, verifies the signature and attaches them to the run as the `signed-build-<commit>` artifact
+(kept 14 days). No GitHub release is created and the `repo` branch is not touched. The APK installs as an update over
+the published extension because it carries the same signature.

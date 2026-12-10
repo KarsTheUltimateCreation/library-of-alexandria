@@ -130,7 +130,7 @@ Target: Tachimanga **4.16+** (extension lib 1.6 support per its changelog). The 
 | Image loading after the headers (body stalls / breaks off) | Recovered only if images go through the extension client | The host shows its own image error; *retry* in the reader asks again |
 | Preference widgets | Switch / List / MultiSelect / EditText are standard extension widgets | — |
 | `OnPreferenceChangeListener` (clear-cache action) | Unknown | The action may not run; use the app's own "clear data" instead |
-| `getMangaUpdate` receives the entry's existing chapters (1.6.12) | Unknown (Mihon: yes) | Needed for: returning no list for an unchanged series (the skip), rebuilding a failing provider's list from the host's rows, keeping an unavailable provider's chapters during an outage, recovering links after the cache was cleared. Without them (simulation): every update returns and rebuilds every list, and an outage removed chapters (13 at 500 series). Adaptive intervals, update feeds and request priority do not depend on them |
+| `getMangaUpdate` receives the entry's existing chapters (1.6.12) | Unknown (Mihon: yes) | Needed for: returning no list for an unchanged series (the skip), rebuilding a failing provider's list from the host's rows, keeping an unavailable provider's chapters during an outage, recovering links after the cache was cleared. Without them (simulation, 500 series): every update returns and rebuilds every list. Retention without them (pre-1.6.12-release fix): chapters only one provider lists are kept (`ex:`, up to 40 per provider) and served while it is down; when more would be at stake (a series on one provider, or two providers down at once) the library update **fails for that entry** (`ChaptersWithheldException`) within 7 days of the provider's last list, so the host keeps its rows. Measured: outage losses 13 → 0 with the manga memo; without memo *and* chapters 3,072 → 189–309 (series state evicted beyond 400 entries). Openings are never refused (they wait for such providers instead). Adaptive intervals, update feeds and request priority do not depend on them |
 | Request priority (reading before library updates) | Host-independent | Reading requests go first in every provider's rate limiter and connection slots. Library updates are recognised as chapters-only refreshes carrying the memo; without a memo they run at normal priority (still behind reading) |
 | Returning no chapter list from `getMangaUpdate` keeps the existing chapters | Expected (Mihon: yes) | Only happens when the host passed its chapters (row above) |
 
@@ -147,12 +147,14 @@ versions. Nothing below has been seen on a device yet; the JVM tests and the lib
 3. **Library update twice** – run a library update, then another right away: the second finishes much faster and
    no chapter disappears. A chapter released since the last update appears on the next update (the freshest linked
    provider is always asked). Read a chapter while an update runs: it should open about as fast as when idle.
-4. **Outage** – turn on airplane mode for part of a library update: no chapter is removed.
+4. **Outage** – turn on airplane mode for part of a library update: no chapter is removed. On a host that passes
+   no chapters (possibly Tachimanga), entries whose provider is unreachable should show an update error and keep
+   their chapters; check that the error does not delete them (`ChaptersWithheldException` relies on that).
 5. **Migration** – migrate 20+ entries at once to Library of Alexandria: titles resolve without long stalls; after
    it ends, open one of them a bit later: its *Sources* report lists more sources than right after migrating is fine.
 6. **Reading with a missing page** – a chapter whose page fails on one source: the same page from another source
-   or the reader's error. Note any page that shows different content (the log names the evidence used; "order not
-   verifiable" marks the unverified case).
+   or the reader's error. Note any page that shows different content (the log names the evidence used; "not
+   substituted" means no evidence was found and the page stays failed).
 7. **Settings** – *Provider health* lists providers with a state; *Export / import confirmed links* shows lines like
    `p:mangapill:… = weebcentral:…`; pasting such a line adds it to *Manual series links*.
 
