@@ -15,10 +15,9 @@ import org.jsoup.nodes.Element
  * MangaPill (English). Selectors adapted from keiyoushi/extensions-source `src/en/mangapill` (Apache-2.0).
  * Images are served from a CDN that requires the site Referer.
  */
-class MangaPillAdapter(ctx: AdapterContext) : HtmlAdapter(ctx) {
+class MangaPillAdapter(ctx: AdapterContext, override val baseUrl: String = "https://mangapill.com") : HtmlAdapter(ctx) {
     override val id = ID
     override val name = "MangaPill"
-    override val baseUrl = "https://mangapill.com"
     override val languages: Set<String> = setOf("en")
     override val limiter: RateLimiter = RateLimiter.shared("mangapill", 2, 1_000)
     override val imageHosts = setOf("readdetectiveconan.com")
@@ -38,17 +37,24 @@ class MangaPillAdapter(ctx: AdapterContext) : HtmlAdapter(ctx) {
         return document("$baseUrl/chapters").select(".grid > div:not([class])").mapNotNull { card(it) }.distinctBy { it.id }
     }
 
-    /** "/manga/2/solo-leveling" -> "2/solo-leveling" */
+    /**
+     * "/manga/2/solo-leveling" -> "2/solo-leveling". Names are read only inside the card's link to the series: on the
+     * chapter feeds (`/chapters`, the home page's recent chapters) the card's bold text is the chapter ("#403").
+     */
     private fun card(el: Element): SourceSeries? {
-        val link = el.selectFirst("a[href^='/manga/']") ?: return null
-        val path = link.attr("href").removePrefix("/manga/").trim('/')
+        val links = el.select("a[href^='/manga/']")
+        val link = links.firstOrNull { it.selectFirst("div") != null } ?: links.firstOrNull() ?: return null
+        val path = link.attr("href").substringBefore('?').removePrefix("/manga/").trim('/')
         if (path.isEmpty()) return null
         val badges = el.select("div.flex.flex-wrap.gap-1").firstOrNull()?.children()?.map { it.text().trim() }.orEmpty()
+        val names = link.select("div").map { it.text().trim() }.filter { it.isNotEmpty() && !CHAPTER_MARK.matches(it) }
+        val title = link.selectFirst("div.font-black, div.font-bold")?.text()?.trim()?.takeIf { it.isNotEmpty() && !CHAPTER_MARK.matches(it) }
+            ?: names.firstOrNull() ?: return null
         return SourceSeries(
             sourceId = id,
             id = path,
-            title = el.selectFirst("div.font-black")?.text() ?: el.selectFirst("div.line-clamp-2")?.text() ?: return null,
-            altTitles = listOfNotNull(el.selectFirst("div.text-xs.line-clamp-2, div.line-clamp-2.text-xs")?.text()),
+            title = title,
+            altTitles = names.filter { it != title }.take(1),
             coverUrl = el.selectFirst("img")?.attr("data-src")?.takeIf { it.isNotBlank() },
             kind = ContentKind.parse(badges.getOrNull(0)),
             year = badges.firstNotNullOfOrNull { it.toIntOrNull()?.takeIf { y -> y in 1900..2100 } },
@@ -103,5 +109,8 @@ class MangaPillAdapter(ctx: AdapterContext) : HtmlAdapter(ctx) {
 
     companion object {
         const val ID = "mangapill"
+
+        /** A chapter marker shown where a title would be ("#403", "Chapter 12"). */
+        private val CHAPTER_MARK = Regex("""^(?:#\s*\d+(?:\.\d+)?|chapter\s+\d+(?:\.\d+)?)$""", RegexOption.IGNORE_CASE)
     }
 }

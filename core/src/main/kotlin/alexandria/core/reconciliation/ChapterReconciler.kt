@@ -5,6 +5,7 @@ import alexandria.core.model.SourceChapter
 import alexandria.core.normalization.ChapterIdentity
 import alexandria.core.normalization.ChapterKind
 import alexandria.core.normalization.ChapterLabelParser
+import alexandria.core.normalization.ChapterNumber
 import alexandria.core.normalization.LabelFlag
 import alexandria.core.normalization.ParsedLabel
 import alexandria.core.normalization.TitleNormalizer
@@ -36,7 +37,19 @@ data class CanonicalChapter(
     val title: String?,
     val releases: List<Release>,
     val uncertain: Boolean = false,
+    /**
+     * Added to the chapter number for ordering and for the number hosts see, when numbering restarts: per season
+     * (S2 Chapter 1 after S1's 25 chapters is 26) or per volume for a provider that restarts every volume. The
+     * chapter's identity ([key]) never includes it.
+     */
+    val numberOffset: Long = 0,
 ) {
+    /** The chapter's place in one continuous numbering ([numberOffset] applied). */
+    val effectiveNumber: ChapterNumber? get() = identity.number?.let { if (numberOffset == 0L) it else ChapterNumber(it.whole + numberOffset, it.fraction) }
+
+    /** The chapter is keyed by volume: its provider restarts numbering every volume. */
+    val volumeKeyed: Boolean get() = ChapterReconciler.VOLUME_KEY.containsMatchIn(key)
+
     val sources: List<String> get() = releases.map { it.sourceId }.distinct()
     val earliestUpload: Long? get() = releases.mapNotNull { it.uploadedAt }.minOrNull()
 }
@@ -69,6 +82,8 @@ class ChapterReconciler {
     fun reconcile(bySource: Map<String, List<SourceChapter>>, settings: AggregatorSettings): ReconcileResult {
         val parsed = bySource.mapValues { (_, list) ->
             val raw = list.map { c ->
+                val known = c.canonicalKey?.let { k -> ChapterIdentity.fromKey(k.substringAfter(':'))?.let { k.substringBefore(':') to it } }
+                if (known != null) return@map Parsed(c, ParsedLabel(known.second, c.title), known.first)
                 val p = ChapterLabelParser.parse(c.label, c.number, c.volume)
                 val lang = (p.languageHint ?: c.language).lowercase()
                 Parsed(c.copy(title = c.title ?: p.title), p, lang)
@@ -85,11 +100,25 @@ class ChapterReconciler {
             .filter { settings.includeSpecials || it.label.identity.kind !in SPECIAL_KINDS }
             .filter { LabelFlag.PREVIEW !in it.label.flags }
 
-        fun baseKey(p: Parsed): String =
-            p.language + ":" + p.label.identity.key(includeVolume = p.chapter.sourceId in volumeReset)
+        fun baseKey(p: Parsed): String = p.chapter.canonicalKey?.takeIf { p.label.identity == ChapterIdentity.fromKey(it.substringAfter(':')) }
+            ?: (p.language + ":" + p.label.identity.key(includeVolume = p.chapter.sourceId in volumeReset))
+
+        // A provider numbering n ahead of the others (detected by aligning chapter titles) lists the others' chapter m
+        // as m + n. Its releases are filed under the chapter they are, where another provider lists that chapter, so a
+        // fallback serves the right pages; elsewhere they keep their own number (identities never change).
+        val shift = offsets.groupBy { it.first }.mapValues { (_, l) -> l.first().third.toLong() }
+        val alignedKeys = accepted.filter { it.chapter.sourceId !in offsetSources }.map { baseKey(it) }.toSet()
+        val corrected = accepted.map { p ->
+            val k = shift[p.chapter.sourceId] ?: return@map p
+            val id = p.label.identity
+            val n = id.number ?: return@map p
+            if (id.kind != ChapterKind.MAIN || n.whole - k < 0) return@map p
+            val moved = p.copy(label = p.label.copy(identity = id.copy(number = ChapterNumber(n.whole - k, n.fraction))))
+            if (baseKey(moved) in alignedKeys) moved else p
+        }
 
         val groups = LinkedHashMap<String, MutableList<Parsed>>()
-        for (p in accepted) {
+        for (p in corrected) {
             var key = baseKey(p)
             if (settings.showAlternativeTranslations && p.chapter.group != null) {
                 key += "@" + TitleNormalizer.compact(p.chapter.group)
@@ -146,7 +175,7 @@ class ChapterReconciler {
         }
 
         // Drop canonical chapters that only exist as external links (nothing readable) when a readable copy is absent.
-        val readable = chapters.filter { c -> c.releases.any { !it.externalOnly } }
+        val readable = withNumberOffsets(chapters.filter { c -> c.releases.any { !it.externalOnly } })
 
         return ReconcileResult(
             chapters = readable.sortedWith(CHAPTER_ORDER),
@@ -154,6 +183,46 @@ class ChapterReconciler {
             numberingOffsets = offsets,
             inputCount = bySource.values.sumOf { it.size },
         )
+    }
+
+    /**
+     * Continuous numbering where it restarts ([CanonicalChapter.numberOffset]): every season after the first starts
+     * after the highest main chapter of the seasons before it, and so does every volume of a provider that restarts
+     * per volume. Per language. Seasons that continue the numbering get no offset.
+     */
+    private fun withNumberOffsets(chapters: List<CanonicalChapter>): List<CanonicalChapter> {
+        if (chapters.none { it.identity.season != null || it.volumeKeyed }) return chapters
+        val offsets = HashMap<String, Long>()
+        for ((_, list) in chapters.groupBy { it.language }) {
+            fun maxWhole(cs: List<CanonicalChapter>) = cs.filter { it.identity.kind == ChapterKind.MAIN }.mapNotNull { it.identity.number?.whole }.maxOrNull() ?: 0L
+            fun minWhole(cs: List<CanonicalChapter>) = cs.filter { it.identity.kind == ChapterKind.MAIN }.mapNotNull { it.identity.number?.whole }.minOrNull()
+            // Seasons (chapters without one count as season 0, before season 1).
+            val seasons = list.groupBy { it.identity.season ?: 0 }.toSortedMap()
+            val restarts = seasons.values.zipWithNext().any { (a, b) -> minWhole(b)?.let { it <= maxWhole(a) } == true }
+            var seasonBase = 0L
+            val seasonOffset = HashMap<Int, Long>()
+            for ((season, cs) in seasons) {
+                seasonOffset[season] = if (restarts) seasonBase else 0L
+                seasonBase += maxWhole(cs)
+            }
+            // Volumes of providers restarting per volume, within each season.
+            val volumeOffset = HashMap<String, Long>()
+            list.filter { it.volumeKeyed }.groupBy { it.identity.season ?: 0 }.forEach { (season, cs) ->
+                var base = 0L
+                val volumes = cs.groupBy { it.identity.volume.orEmpty() }.entries.sortedWith(compareBy({ it.key.toDoubleOrNull() ?: Double.MAX_VALUE }, { it.key }))
+                for ((volume, vcs) in volumes) {
+                    volumeOffset["$season|$volume"] = base
+                    base += maxWhole(vcs)
+                }
+            }
+            for (c in list) {
+                val season = c.identity.season ?: 0
+                val v = if (c.volumeKeyed) volumeOffset["$season|${c.identity.volume.orEmpty()}"] ?: 0L else 0L
+                val total = (seasonOffset[season] ?: 0L) + v
+                if (total != 0L) offsets[c.key] = total
+            }
+        }
+        return if (offsets.isEmpty()) chapters else chapters.map { c -> offsets[c.key]?.let { c.copy(numberOffset = it) } ?: c }
     }
 
     /**
@@ -250,9 +319,12 @@ class ChapterReconciler {
                 ?: a.key.compareTo(b.key)
         }
 
+        /** Canonical keys of chapters keyed by volume: "en:v3:c:5". */
+        internal val VOLUME_KEY = Regex("""^[^:]+:v[^:]+:""")
+
         private fun compareAnchors(a: CanonicalChapter, b: CanonicalChapter): Int {
-            val na = a.identity.number
-            val nb = b.identity.number
+            val na = a.effectiveNumber
+            val nb = b.effectiveNumber
             return when {
                 na != null && nb != null -> na.compareTo(nb)
                 na == null && nb == null -> anchorlessRank(a.identity.kind).compareTo(anchorlessRank(b.identity.kind))

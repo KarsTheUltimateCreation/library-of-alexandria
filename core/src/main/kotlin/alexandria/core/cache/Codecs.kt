@@ -15,6 +15,11 @@ data class StoredChapterList(
     @SerialName("p") val sourceId: String,
     @SerialName("s") val seriesId: String,
     @SerialName("c") val chapters: List<StoredChapter>,
+    /**
+     * Chapters kept although the provider's latest list lacked them (id -> consecutive lists without it): a list that
+     * suddenly lost many chapters is more likely truncated (an error page, a partial answer) than a mass removal.
+     */
+    @SerialName("m") val missing: Map<String, Int>? = null,
 ) {
     fun toChapters(): List<SourceChapter> = chapters.map { c ->
         SourceChapter(
@@ -25,6 +30,31 @@ data class StoredChapterList(
     }
 
     companion object {
+        /** Lists in a row a chapter may be absent from (after a suspicious drop) before it is let go. */
+        const val MAX_ABSENT = 3
+
+        /**
+         * The list to keep after a fetch returned [fresh]. Chapters the previous list had are dropped at once when only
+         * a few disappeared (a re-upload, a removed chapter). When at least 3 and 10% of them vanished together, they
+         * are kept and counted; each is let go once [MAX_ABSENT] consecutive lists confirm it is gone. Chapters kept
+         * that way earlier are counted the same, whatever the size of the current drop.
+         */
+        fun merged(previous: StoredChapterList?, sourceId: String, seriesId: String, fresh: List<SourceChapter>): StoredChapterList {
+            val base = of(sourceId, seriesId, fresh)
+            if (previous == null || previous.seriesId != seriesId) return base
+            val freshIds = fresh.mapTo(HashSet()) { it.id }
+            val gone = previous.chapters.filter { it.id !in freshIds }
+            if (gone.isEmpty()) return base
+            val carried = previous.missing.orEmpty()
+            val suspicious = gone.size >= 3 && gone.size * 10 >= previous.chapters.size
+            val keep = gone.mapNotNull { c ->
+                val count = (carried[c.id] ?: if (suspicious) 0 else return@mapNotNull null) + 1
+                if (count >= MAX_ABSENT) null else c to count
+            }
+            if (keep.isEmpty()) return base
+            return base.copy(chapters = base.chapters + keep.map { it.first }, missing = keep.associate { it.first.id to it.second })
+        }
+
         fun of(sourceId: String, seriesId: String, list: List<SourceChapter>) = StoredChapterList(
             sourceId, seriesId,
             list.map { c ->

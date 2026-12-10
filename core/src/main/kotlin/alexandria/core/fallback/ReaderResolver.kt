@@ -197,6 +197,28 @@ class ReaderResolver(
         return (tryPages(release, settings) as? Fetched.Ok)?.pages?.also { alternatePages[altKey(chapterRef, release)] = it }
     }
 
+    /**
+     * The page of [altPages] (another release of [res]'s chapter) that shows the same image as [res]'s page [index],
+     * decided by [PageAlignment] from the dimensions of neighbouring pages; null when no safe mapping exists.
+     */
+    suspend fun alignedPage(res: PageResolution, altPages: List<ReaderPage>, index: Int): ReaderPage? {
+        suspend fun dims(page: ReaderPage?): PageAlignment.Dims? {
+            if (page == null || page.lazy) return null
+            return try {
+                withProviderTimeout("alignment probe", ALIGN_PROBE_MS) {
+                    ImageProbe.probe(probeClient, FallbackInterceptor.stripTag(page.imageUrl), page.headers.toHeaders(), maxBytes = 32 * 1024)
+                }?.let { PageAlignment.Dims(it.width, it.height) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+        val target = PageAlignment.map(index, res.pages.size, altPages.size, { dims(res.pages.getOrNull(it)) }, { dims(altPages.getOrNull(it)) })
+        if (target != null && target != index) log("chapter ${res.chapterRef}: page $index replaced by page $target of another release (pages aligned by size)")
+        return target?.let { altPages.getOrNull(it) }
+    }
+
     /** The actual image of [page] ([ReaderPage.lazy] pages are viewer pages that must be resolved first). */
     suspend fun image(sourceId: String, page: ReaderPage, settings: AggregatorSettings): ReaderPage {
         if (!page.lazy) return page
@@ -283,5 +305,8 @@ class ReaderResolver(
          * a page list and its first image is not the one to read from anyway; it stays a fallback.
          */
         const val COMPARISON_GRACE_MS = 1_500L
+
+        /** One dimension probe while aligning pages for a failed image. */
+        const val ALIGN_PROBE_MS = 5_000L
     }
 }

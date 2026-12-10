@@ -84,6 +84,25 @@ data class ChapterIdentity(
      * providers number chapters continuously and only some of them show the volume; it is
      * included only for providers detected to restart numbering every volume.
      */
+    companion object {
+        private val VOLUME_PREFIX = Regex("""^v([^:]+):""")
+        private val SEASON_PREFIX = Regex("""^s(\d+):""")
+
+        /** The identity a [key] was built from (inverse of [key]); null when [key] is not one. */
+        fun fromKey(key: String): ChapterIdentity? {
+            var rest = key
+            val volume = VOLUME_PREFIX.find(rest)?.also { rest = rest.substring(it.range.last + 1) }?.groupValues?.get(1)
+            val season = SEASON_PREFIX.find(rest)?.also { rest = rest.substring(it.range.last + 1) }?.groupValues?.get(1)?.toIntOrNull()
+            val code = rest.substringBefore(':')
+            val kind = ChapterKind.entries.firstOrNull { it.code == code } ?: return null
+            if (kind == ChapterKind.UNKNOWN) return ChapterIdentity(kind, season = season, volume = volume, text = rest.substringAfter(':', ""))
+            val parts = rest.split(':').drop(1)
+            val number = parts.firstOrNull { !it.startsWith("p") }?.let { ChapterNumber.parse(it) ?: return null }
+            val part = parts.firstOrNull { it.startsWith("p") }?.removePrefix("p")?.toIntOrNull()
+            return ChapterIdentity(kind, number, part, season, volume)
+        }
+    }
+
     fun key(includeVolume: Boolean = false): String = buildString {
         if (includeVolume && volume != null) append("v").append(volume).append(':')
         if (season != null) append("s").append(season).append(':')

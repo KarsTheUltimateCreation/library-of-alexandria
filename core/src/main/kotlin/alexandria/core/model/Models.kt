@@ -251,6 +251,11 @@ data class SourceChapter(
     /** Chapter only readable on an external site; it cannot provide pages. */
     val externalOnly: Boolean = false,
     val webUrl: String? = null,
+    /**
+     * Canonical chapter key ("en:c:10.5") this release is known to belong to, for a list rebuilt from the host's own
+     * chapter records ([alexandria.core.HostChapter]): grouped under that key instead of parsing [label]. Never stored.
+     */
+    @kotlinx.serialization.Transient val canonicalKey: String? = null,
 )
 
 @Serializable

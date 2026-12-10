@@ -34,7 +34,7 @@ import java.util.Base64
  * alternative instead of reaching the reader as a broken page. Larger images are streamed as before (no recovery
  * possible: their first bytes have already been handed out).
  *
- * Limits: a page can only be substituted when the alternative release has the same number of pages; hosts
+ * Limits: a page is substituted only where [PageAlignment] finds the alternative release's matching page; hosts
  * that load images with their own client (not verified for Tachimanga) simply ignore the fragment, and so does
  * this recovery. Alternatives are fetched with `runBlocking` on the calling OkHttp thread, so under extreme
  * saturation of the host's dispatcher a recovery waits for a free slot (bounded by the provider timeouts).
@@ -79,8 +79,8 @@ class FallbackInterceptor(
             val pages = runCatching {
                 runBlocking { gate.withPermit { resolver.alternatePages(chapterRef, alt, s) } }
             }.getOrNull() ?: continue
-            if (pages.size != resolution.pages.size) continue // cannot map page indices safely
-            val listed = pages.getOrNull(index) ?: continue
+            // Same position only with evidence that both releases list the same images in the same order.
+            val listed = runCatching { runBlocking { resolver.alignedPage(resolution, pages, index) } }.getOrNull() ?: continue
             val page = runCatching { runBlocking { resolver.image(alt.sourceId, listed, s) } }.getOrNull() ?: continue
             val url = page.imageUrl.toHttpUrlOrNull() ?: continue
             val altRequest = request.newBuilder().url(url).apply {

@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.extension.all.libraryofalexandria
 
 import alexandria.core.Aggregator
 import alexandria.core.ChapterUrl
+import alexandria.core.HostChapter
 import alexandria.core.Refresh
 import alexandria.core.SeriesCard
 import alexandria.core.SeriesKey
@@ -38,6 +39,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -103,6 +105,15 @@ class LibraryOfAlexandria : HttpSource(), ConfigurableSource {
             .build()
     }
 
+    /**
+     * Provider API requests, page lists and image probes: the same interceptors and connection pool as [client], but
+     * their own dispatcher. Image recovery runs inside the host's image calls on [client]'s dispatcher and waits for
+     * these requests; on a shared dispatcher, a burst of failing images could hold every slot those requests need.
+     */
+    private val apiClient: OkHttpClient by lazy {
+        client.newBuilder().dispatcher(Dispatcher().apply { maxRequests = 48; maxRequestsPerHost = 6 }).build()
+    }
+
     @Volatile private var aggregatorOrNull: Aggregator? = null
 
     private val aggregator: Aggregator by lazy {
@@ -117,10 +128,10 @@ class LibraryOfAlexandria : HttpSource(), ConfigurableSource {
         )
         val lists = CacheManager(listStore, maxPersistedEntries = MAX_STORED_LISTS, maxPersistedChars = MAX_STORED_LIST_CHARS)
         val health = ProviderHealth(store)
-        val ctx = AdapterContext(client, json, userAgent)
+        val ctx = AdapterContext(apiClient, json, userAgent)
         val registry = SourceRegistry.defaults(ctx, health)
-        val meta = MetadataResolver(MangaBakaClient(client, json, userAgent), AniListClient(client, json, userAgent), cache, log = ::log)
-        Aggregator(registry, meta, cache, client, log = ::log, listCache = lists).also { aggregatorOrNull = it }
+        val meta = MetadataResolver(MangaBakaClient(apiClient, json, userAgent), AniListClient(apiClient, json, userAgent), cache, log = ::log)
+        Aggregator(registry, meta, cache, apiClient, log = ::log, listCache = lists).also { aggregatorOrNull = it }
     }
 
     // ------------------------------------------------------------------ browse
@@ -167,11 +178,15 @@ class LibraryOfAlexandria : HttpSource(), ConfigurableSource {
         val key = SeriesKey.parse(manga.url) ?: throw IllegalArgumentException("Unrecognised Library of Alexandria entry: ${manga.url}")
         val known = readMemo(manga)
         val s = settings()
+        // The host's chapters with their release memos: links are recovered from them, and a provider that fails with
+        // nothing cached is rebuilt from them instead of losing its chapters.
+        val host = chapters.map { c -> HostChapter(c.url, c.name, decodeReleases(c).orEmpty()) }
         // The host asked (library update, refresh, first open): fetch again, except lists fetched moments ago.
         val update = aggregator.update(
             key, known, fetchDetails, fetchChapters, s, Refresh.EXPLICIT,
             titleHint = manga.title.takeIf { it.isNotBlank() },
-            recovered = recoveredLinks(chapters),
+            recovered = recoveredLinks(host),
+            hostChapters = host,
         )
 
         val newManga = if (fetchDetails) {
@@ -320,8 +335,8 @@ class LibraryOfAlexandria : HttpSource(), ConfigurableSource {
      * provider, the series most of its releases belong to. They let an entry keep its links when the extension's own
      * cache was cleared or evicted, without searching or asking a metadata service.
      */
-    private fun recoveredLinks(chapters: List<SChapter>): Map<String, String> = runCatching {
-        chapters.asSequence().take(400).flatMap { decodeReleases(it).orEmpty().asSequence() }
+    private fun recoveredLinks(chapters: List<HostChapter>): Map<String, String> = runCatching {
+        chapters.asSequence().take(400).flatMap { it.releases.asSequence() }
             .groupBy { it.sourceId }
             .mapValues { (_, rs) -> rs.groupingBy { it.seriesId }.eachCount().maxByOrNull { it.value }!!.key }
     }.getOrDefault(emptyMap())
