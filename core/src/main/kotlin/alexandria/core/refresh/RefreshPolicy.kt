@@ -28,13 +28,22 @@ data class ListMark(
 /**
  * Library-update policy: which linked providers are asked, and how often.
  *
- *  - **Leaders** ([leaders]): the [LEADERS] providers whose lists reached the highest chapter (freshest), ties broken
- *    by reliability and latency. A provider without a mark is always asked (nothing is known about it).
- *  - **Adaptive interval** ([interval]): from the series' publication activity. A chapter is "due" when the time since
- *    the last release approaches the usual gap between releases; until then the series is checked less often.
- *    Finished and long-inactive series are checked rarely. Without history the interval is [MIN_INTERVAL].
+ *  - **Primary** ([primary]): the linked provider whose list reached the highest chapter (freshest), ties broken by
+ *    reliability and latency. An explicit library update always asks it (a list fetched in the last [MIN_INTERVAL] is
+ *    reused: two updates in a row), so a chapter released on it is found by the next update whatever the series'
+ *    schedule predicted. Only a finished or long-dormant series reuses its primary list, for at most
+ *    [FINISHED_PRIMARY_INTERVAL] (a daily update still asks every day).
+ *  - **Leaders** ([leaders]): the primary and the next freshest provider. A provider without a mark is always asked
+ *    (nothing is known about it).
+ *  - **Adaptive interval** ([interval]) for the other leader: from the series' publication activity. A chapter is
+ *    "due" when the time since the last release approaches the usual gap between releases; until then it is checked
+ *    less often. Finished and long-inactive series are checked rarely. Without history the interval is [MIN_INTERVAL].
  *  - Non-leaders are asked at most every [SECONDARY_INTERVAL] (or the adaptive interval when longer): they back the
- *    leaders up for gaps and fallback, and a new chapter appears on a leader first.
+ *    primary up for gaps and fallback, and a new chapter appears on the freshest provider first.
+ *
+ * Adaptive scheduling therefore only thins out the secondary checks; it never decides that the freshest list need not
+ * be looked at. (1.6.12 before this applied the adaptive interval, up to [MAX_ACTIVE_INTERVAL], to every leader: an
+ * early or bonus release could wait up to 36 h for an explicit update to list it.)
  *
  * A provider's update feed overrides the interval in both directions (see [UpdateFeeds]): an entry newer than the
  * last check means "ask now", a feed covering the whole time since the last check without one means "unchanged".
@@ -55,6 +64,9 @@ object RefreshPolicy {
     /** Longest interval for a series that is still publishing. */
     const val MAX_ACTIVE_INTERVAL = 36 * HOUR
 
+    /** Longest an explicit library update reuses the primary list of a finished or dormant series. */
+    const val FINISHED_PRIMARY_INTERVAL = 20 * HOUR
+
     /** Interval of a finished series, or one without a release for [DORMANT_AFTER]. */
     const val DORMANT_INTERVAL = 72 * HOUR
     const val DORMANT_AFTER = 180 * DAY
@@ -71,6 +83,13 @@ object RefreshPolicy {
         return (cadenceMs / 4).coerceIn(MIN_INTERVAL, MAX_ACTIVE_INTERVAL)
     }
 
+    /** How long an explicit library update may reuse the primary provider's list (see the class comment). */
+    fun primaryInterval(lastReleaseAt: Long?, status: PublicationStatus, now: Long): Long {
+        val finished = status == PublicationStatus.COMPLETED || status == PublicationStatus.CANCELLED
+        val dormant = lastReleaseAt != null && now - lastReleaseAt > DORMANT_AFTER
+        return if (finished || dormant) FINISHED_PRIMARY_INTERVAL else MIN_INTERVAL
+    }
+
     /** Median gap between the last releases of main chapters, and the latest release time (null when unknown). */
     fun cadence(chapters: List<CanonicalChapter>): Pair<Long?, Long?> {
         val times = chapters.asSequence().filter { it.identity.kind == ChapterKind.MAIN }.mapNotNull { it.earliestUpload }.filter { it > 0 }
@@ -81,15 +100,23 @@ object RefreshPolicy {
         return median to last
     }
 
-    /** Providers asked on every library update (see the class comment). */
-    fun leaders(bound: Collection<String>, marks: Map<String, ListMark>, health: ProviderHealth?): Set<String> {
-        val unknown = bound.filter { marks[it] == null }
-        val known = bound.filter { marks[it] != null }.sortedWith(
+    /** Providers with a mark, freshest first (highest chapter, then reliability, then latency). */
+    private fun byFreshness(bound: Collection<String>, marks: Map<String, ListMark>, health: ProviderHealth?): List<String> =
+        bound.filter { marks[it] != null }.sortedWith(
             compareByDescending<String> { marks[it]?.head?.let(ChapterNumber::parse) ?: ChapterNumber(-1) }
                 .thenByDescending { health?.get(it)?.successRate ?: 0.0 }
-                .thenBy { health?.get(it)?.avgLatencyMs?.takeIf { ms -> ms > 0 } ?: Long.MAX_VALUE },
+                .thenBy { health?.get(it)?.avgLatencyMs?.takeIf { ms -> ms > 0 } ?: Long.MAX_VALUE }
+                .thenBy { it },
         )
-        return (unknown + known.take(LEADERS)).toSet()
+
+    /** The freshest provider with a mark among [bound] (see the class comment); null when none has one. */
+    fun primary(bound: Collection<String>, marks: Map<String, ListMark>, health: ProviderHealth?): String? =
+        byFreshness(bound, marks, health).firstOrNull()
+
+    /** Providers asked on every library update, or by the adaptive interval (see the class comment). */
+    fun leaders(bound: Collection<String>, marks: Map<String, ListMark>, health: ProviderHealth?): Set<String> {
+        val unknown = bound.filter { marks[it] == null }
+        return (unknown + byFreshness(bound, marks, health).take(LEADERS)).toSet()
     }
 
     fun mark(chapters: List<alexandria.core.model.SourceChapter>, at: Long, head: ChapterNumber?): ListMark =

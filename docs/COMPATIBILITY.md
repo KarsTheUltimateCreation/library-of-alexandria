@@ -122,14 +122,16 @@ Target: Tachimanga **4.16+** (extension lib 1.6 support per its changelog). The 
 |---|---|---|
 | Install from `index.pb` | Same format as Keiyoushi's repo | — |
 | Lib 1.6 suspend API | Supported since 4.16 per changelog | — |
-| `SManga.memo` / `SChapter.memo` | Unknown | Provider links come from the extension's own cache; if that was lost too, from the release memos in chapter records; if those are missing as well, from the title (two sources must corroborate) or a manual link |
+| `SManga.memo` (series state on library updates) | Unknown | Measured in the library simulation (1,000 series, see docs/benchmarks): without it, list marks were lost for any library larger than the 400 cached states (a sequential update evicts each state before its next turn) and every update refetched every list. Since the pre-release pass a compact copy of the marks (`mk:`, up to 3,000 series) is kept when a host is seen updating without memos, so only the first update after installing refetches everything. Links still come from the release memos in chapter records |
+| `SChapter.memo` (releases per chapter) | Unknown | Provider links come from the extension's own cache; if that was lost too, from the title (two sources must corroborate) or a manual link. Reading resolves releases from the in-memory list (64 series) or refetches lists: in the simulation reading took about twice as long (median 0.9 → 1.8 s) |
 | Search page 2 (`hasNextPage`) | Expected (standard paging) | Without it, the remaining providers are still asked on page 1 when the main ones find little, and *Search every source* asks all of them |
 | Images loaded through the extension's OkHttp client | Unknown | Page-level and cover-level fallback silently do nothing; chapter-level fallback (in `getPageList`) still works |
 | `getSharedPreferences("source_<id>_cache")`, `("source_<id>_chapters")` | Expected (standard API) | Falls back to an in-memory cache: links and chapter lists are not kept across restarts, so the first opening after a restart refetches them |
 | Image loading after the headers (body stalls / breaks off) | Recovered only if images go through the extension client | The host shows its own image error; *retry* in the reader asks again |
 | Preference widgets | Switch / List / MultiSelect / EditText are standard extension widgets | — |
 | `OnPreferenceChangeListener` (clear-cache action) | Unknown | The action may not run; use the app's own "clear data" instead |
-| `getMangaUpdate` receives the entry's existing chapters (1.6.12) | Unknown (Mihon: yes) | Without them an unchanged series' list is rebuilt and returned on every library update (no skip), and a failing provider whose cached list was evicted cannot be rebuilt from them; nothing else changes |
+| `getMangaUpdate` receives the entry's existing chapters (1.6.12) | Unknown (Mihon: yes) | Needed for: returning no list for an unchanged series (the skip), rebuilding a failing provider's list from the host's rows, keeping an unavailable provider's chapters during an outage, recovering links after the cache was cleared. Without them (simulation): every update returns and rebuilds every list, and an outage removed chapters (13 at 500 series). Adaptive intervals, update feeds and request priority do not depend on them |
+| Request priority (reading before library updates) | Host-independent | Reading requests go first in every provider's rate limiter and connection slots. Library updates are recognised as chapters-only refreshes carrying the memo; without a memo they run at normal priority (still behind reading) |
 | Returning no chapter list from `getMangaUpdate` keeps the existing chapters | Expected (Mihon: yes) | Only happens when the host passed its chapters (row above) |
 
 ### Device checklist (1.6.12, Tachimanga on iPhone)
@@ -143,13 +145,14 @@ versions. Nothing below has been seen on a device yet; the JVM tests and the lib
 2. **Latest** – *Latest* shows series titles, never "#403"-style chapter numbers; two different works with the same
    name are two entries.
 3. **Library update twice** – run a library update, then another right away: the second finishes much faster and
-   no chapter disappears. After a day, new chapters appear (from MangaPill/MangaDex on the next update; from other
-   providers on their interval).
+   no chapter disappears. A chapter released since the last update appears on the next update (the freshest linked
+   provider is always asked). Read a chapter while an update runs: it should open about as fast as when idle.
 4. **Outage** – turn on airplane mode for part of a library update: no chapter is removed.
 5. **Migration** – migrate 20+ entries at once to Library of Alexandria: titles resolve without long stalls; after
    it ends, open one of them a bit later: its *Sources* report lists more sources than right after migrating is fine.
 6. **Reading with a missing page** – a chapter whose page fails on one source: the same page from another source
-   (or the reader's error), never a different page.
+   or the reader's error. Note any page that shows different content (the log names the evidence used; "order not
+   verifiable" marks the unverified case).
 7. **Settings** – *Provider health* lists providers with a state; *Export / import confirmed links* shows lines like
    `p:mangapill:… = weebcentral:…`; pasting such a line adds it to *Manual series links*.
 

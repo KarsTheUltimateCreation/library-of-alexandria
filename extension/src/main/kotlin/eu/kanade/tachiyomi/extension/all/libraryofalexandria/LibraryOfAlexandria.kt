@@ -124,6 +124,8 @@ class LibraryOfAlexandria : HttpSource(), ConfigurableSource {
                 "state:" to 400, "idx:" to 2000, "rej:" to 300, "cimg:" to 600, "cover:best:" to 400,
                 // Identities of one work saved under several keys, and numbered-part series ids (1.6.10).
                 "canon:" to 400, "aliases:" to 400, "vid:" to 600,
+                // Compact list marks per series (~200 characters each): incremental library updates without a memo.
+                "mk:" to 3000,
             ),
         )
         val lists = CacheManager(listStore, maxPersistedEntries = MAX_STORED_LISTS, maxPersistedChars = MAX_STORED_LIST_CHARS)

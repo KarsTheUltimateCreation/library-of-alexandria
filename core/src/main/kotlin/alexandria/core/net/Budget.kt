@@ -18,6 +18,31 @@ class NetClock(val now: () -> Long) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<NetClock>
 }
 
+/**
+ * How urgently a request is needed, carried in the coroutine context. Every shared resource a request waits for (a
+ * service's concurrency slots, its rate-limit tokens) serves waiting [INTERACTIVE] requests before [NORMAL] ones and
+ * those before [BULK] ones, so a library update or background discovery cannot hold up a chapter the user is opening.
+ * Priority only orders the queue: it never raises a provider's rate limit.
+ */
+class RequestPriority private constructor(val level: Int) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<RequestPriority> {
+        /** Reading: page lists, page images and their fallbacks. */
+        val INTERACTIVE = RequestPriority(0)
+
+        /** Default: searches, opening a series. */
+        val NORMAL = RequestPriority(1)
+
+        /** Library updates, background discovery and verification. */
+        val BULK = RequestPriority(2)
+
+        const val LEVELS = 3
+    }
+
+    override fun toString() = when (level) { 0 -> "INTERACTIVE"; 1 -> "NORMAL"; else -> "BULK" }
+}
+
+internal suspend fun requestLevel(): Int = currentCoroutineContext()[RequestPriority]?.level ?: RequestPriority.NORMAL.level
+
 internal suspend fun netNow(): Long = (currentCoroutineContext()[NetClock]?.now ?: System::currentTimeMillis)()
 
 /**

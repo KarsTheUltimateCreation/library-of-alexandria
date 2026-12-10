@@ -258,9 +258,14 @@ fresh list lacks is kept only if its release memo shows it came solely from unav
 - Provider health is shown as text in the settings (success rate, latency, cooling down / broken); hosts have no
   diagnostics screen for extensions.
 - Translation accuracy is not assessed.
-- Page-level fallback maps pages between releases by comparing the image sizes around the failed page (1.7,
-  `PageAlignment`): an inserted credits page is skipped, but releases whose pages all share one size and whose
-  counts differ cannot be aligned, and the page is not substituted (never a wrong page).
+- Page-level fallback maps pages between releases with evidence from the pages around the failed one (`PageAlignment`,
+  up to two neighbours on each side, measured with small ranged requests): the same file on both releases (pixel size
+  and byte length), a distinctive pattern of page shapes, or file sizes that rise and fall together. An offset the
+  neighbours contradict (shape, or sizes that do not scale together) is never used, and an inserted credits page is
+  skipped when the evidence locates it. **Not proven safe**: when every page has one size and the file sizes are
+  unknown (no `Content-Range`) or uniform, nothing can verify the order; the same position is then used if the page
+  counts match (logged as unverified), and a release with the same count but a shifted order would show a wrong page.
+  With different counts and no such evidence, nothing is substituted.
 - Image recovery after the headers arrived needs the image to be read by the interceptor first (bounded to 12 MB);
   it only happens on hosts that load images through the extension's client (verified in Mihon's source, **not
   verified for Tachimanga**). Larger images stream as before and cannot be recovered mid-download.
