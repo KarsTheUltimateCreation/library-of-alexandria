@@ -30,7 +30,7 @@ tasks.test {
     // Live network tests only run when explicitly requested: LOA_LIVE=1 ./gradlew :core:test
     environment("LOA_LIVE", System.getenv("LOA_LIVE") ?: "")
     // Opt-in benchmarks (see LibraryScaleBenchmark, RateLimitBenchmark).
-    listOf("LOA_BENCH", "LOA_BENCH_OUT", "LOA_BENCH_SCALE", "LOA_SCALE", "LOA_SCALE_SIZES", "LOA_SCALE_OUT", "LOA_STRESS")
+    listOf("LOA_BENCH", "LOA_BENCH_OUT", "LOA_BENCH_SCALE", "LOA_SCALE", "LOA_SCALE_SIZES", "LOA_SCALE_OUT", "LOA_STRESS", "LOA_SCALE_DEBUG")
         .forEach { environment(it, System.getenv(it) ?: "") }
     maxHeapSize = "2g"
     testLogging {

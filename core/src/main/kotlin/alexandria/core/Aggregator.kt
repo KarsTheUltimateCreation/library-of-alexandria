@@ -40,6 +40,7 @@ import alexandria.core.ranking.ChapterQualityAnalyzer
 import alexandria.core.ranking.SourceRanker
 import alexandria.core.reconciliation.CanonicalChapter
 import alexandria.core.reconciliation.ChapterReconciler
+import alexandria.core.reconciliation.HostNumbers
 import alexandria.core.reconciliation.Release
 import alexandria.core.sources.ProviderRole
 import alexandria.core.sources.SourceAdapter
@@ -61,7 +62,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -106,6 +109,12 @@ data class SeriesState(
 
 /** One search/browse result. [hit] is the provider entry it was built from (for local filtering), when there is one. */
 data class SeriesCard(val key: SeriesKey, val title: String, val coverUrl: String?, val hit: SourceSeries? = null)
+
+/**
+ * A chapter the host already has (passed back on refresh): its URL (series key + canonical chapter key), name and the
+ * releases its memo recorded. Lets a provider's last known list be rebuilt when it fails and nothing is cached.
+ */
+data class HostChapter(val url: String, val name: String?, val releases: List<Release>)
 
 data class ChapterEntry(
     val url: String,
@@ -446,7 +455,8 @@ class Aggregator(
      * also returns "Don Dracula").
      */
     private fun providerCards(
-        query: String,
+        /** Null for a listing (latest updates): no relevance filter, entries keep their own titles. */
+        query: String?,
         hits: Map<String, List<SourceSeries>>,
         settings: AggregatorSettings,
         claimed: Set<Pair<String, String>>,
@@ -455,7 +465,7 @@ class Aggregator(
         late: Boolean = false,
     ): List<Ranked> {
         val pool = hits.flatMap { (sid, list) -> list.filter { (sid to it.id) !in claimed && it.kind != ContentKind.NOVEL } }
-            .filter { relevanceOf(query, it) >= SearchRelevance.PROVIDER_HIT_MIN }
+            .filter { query == null || relevanceOf(query, it) >= SearchRelevance.PROVIDER_HIT_MIN }
         val clusters = SearchClusterer.cluster(
             pool,
             keyOf = { s -> indexedKey(s)?.let(::canonicalOf) },
@@ -468,7 +478,7 @@ class Aggregator(
             canAnchor = { sid -> registry[sid]?.standaloneResults != false },
             // Numbered parts folded into one series are a series, whichever kind of site they came from.
             roleOf = { s -> if (VolumeSeries.isComposite(s.id)) ProviderRole.SERIES else registry[s.sourceId]?.role },
-            relevance = { s -> SearchRelevance.score(query, s.title) },
+            relevance = { s -> if (query == null) 0.0 else SearchRelevance.score(query, s.title) },
             choose = ::chooseIdentity,
         )
         return clusters.mapIndexed { i, c ->
@@ -487,8 +497,8 @@ class Aggregator(
                 ?: byPreference.filter { registry[it.sourceId]?.standaloneResults != false }.firstNotNullOfOrNull { it.coverUrl }
             // A grouped result is shown under the name closest to what was searched: sites name one series differently
             // ("Apocalypse Bringer Mynoghra" / "… - World Conquest Begins with …"), and hosts match migrations on it.
-            val title = (pinned?.value ?: c.key)?.let { storedTitle(it) } ?: closestTitle(query, c.members) ?: anchor.title
-            Ranked(SeriesCard(key, title, cover, anchor), c.members.maxOf { relevanceOf(query, it) }, i, c.members)
+            val title = (pinned?.value ?: c.key)?.let { storedTitle(it) } ?: query?.let { closestTitle(it, c.members) } ?: anchor.title
+            Ranked(SeriesCard(key, title, cover, anchor), if (query == null) 0.0 else c.members.maxOf { relevanceOf(query, it) }, i, c.members)
         }
     }
 
@@ -551,18 +561,28 @@ class Aggregator(
             val list = guarded(adapter, settings) { adapter.popular(page) }.orEmpty()
             if (list.isEmpty()) continue
             list.forEach { registry.noteImage(it.coverUrl, it.sourceId) }
-            return list.map { providerCard(it) } to true
+            return list.map { providerCard(it) }.distinctBy { it.key.value } to true
         }
         return emptyList<SeriesCard>() to false
     }
 
+    /**
+     * Recently updated series of the first two browsing providers, most recent first. Entries are grouped exactly as
+     * search results are ([SearchClusterer]: one entry per provider, same title and edition, nothing contradictory;
+     * hints verified when opened), never by title alone: two different works sharing a name stay two cards.
+     */
     suspend fun latest(page: Int, settings: AggregatorSettings): Pair<List<SeriesCard>, Boolean> = coroutineScope {
         val lists = registry.forBrowsing(settings).take(2).map { a ->
-            async { guarded(a, settings) { a.latest(page) }.orEmpty() }
+            async { guarded(a, settings) { a.latest(page) }.orEmpty().distinctBy { it.id } }
         }.awaitAll()
-        val merged = lists.flatten().distinctBy { TitleNormalizer.compact(it.title) }
+        // Interleaved so both providers' most recent updates come first.
+        val merged = (0 until (lists.maxOfOrNull { it.size } ?: 0)).flatMap { i -> lists.mapNotNull { it.getOrNull(i) } }
         merged.forEach { registry.noteImage(it.coverUrl, it.sourceId) }
-        merged.map { providerCard(it) }.distinctBy { it.key.value } to merged.isNotEmpty()
+        val position = HashMap<String, Int>()
+        merged.forEachIndexed { i, h -> position.putIfAbsent("${h.sourceId}:${h.id}", i) }
+        val ranked = providerCards(null, merged.groupBy { it.sourceId }, settings, emptySet())
+        val cards = ranked.sortedBy { r -> r.members.minOf { position["${it.sourceId}:${it.id}"] ?: Int.MAX_VALUE } }.map { it.card }.distinctBy { it.key.value }
+        cards to merged.isNotEmpty()
     }
 
     /** A provider listing entry, shown as the series it is already linked to when there is one. */
@@ -573,6 +593,9 @@ class Aggregator(
     }
 
     // ---------------------------------------------------------------- details + chapters
+
+    /** Striped per-series locks (bounded; two series rarely share one, and then only wait for each other). */
+    private val seriesLocks = Array(64) { Mutex() }
 
     /** Updates in progress: hosts often ask for the same series twice at once (details, then chapters). */
     private val inflight = ConcurrentHashMap<String, CompletableDeferred<SeriesUpdate>>()
@@ -591,6 +614,7 @@ class Aggregator(
         intent: Refresh = Refresh.EXPLICIT,
         titleHint: String? = null,
         recovered: Map<String, String> = emptyMap(),
+        hostChapters: List<HostChapter> = emptyList(),
     ): SeriesUpdate {
         val flightKey = "${key.value}|$fetchDetails|$fetchChapters"
         // Join an identical request, or one doing strictly more (details + chapters covers chapters only).
@@ -604,7 +628,13 @@ class Aggregator(
                 // The other caller failed; try once on our own below.
             }
         }
-        val run: suspend () -> SeriesUpdate = { updateNow(key, knownState, fetchDetails, fetchChapters, settings, intent, titleHint, recovered) }
+        // One update per series at a time: a details-only and a chapters-only update do not join each other, and both
+        // rewrite the series' state (the later save could drop a link the other just made).
+        val run: suspend () -> SeriesUpdate = {
+            seriesLocks[Math.floorMod(key.value.hashCode(), seriesLocks.size)].withLock {
+                updateNow(key, knownState, fetchDetails, fetchChapters, settings, intent, titleHint, recovered, hostChapters)
+            }
+        }
         val mine = CompletableDeferred<SeriesUpdate>()
         inflight.putIfAbsent(flightKey, mine)?.let { running ->
             return try { running.await() } catch (e: CancellationException) {
@@ -631,6 +661,7 @@ class Aggregator(
         intent: Refresh,
         titleHint: String?,
         recovered: Map<String, String>,
+        hostChapters: List<HostChapter>,
     ): SeriesUpdate {
         // The user opening a series: every source's chapter list only needs its series id, so it is asked right away,
         // alongside the details and link verification, instead of after them (an opening then takes about as long as
@@ -683,7 +714,7 @@ class Aggregator(
         val coverJob = if (fetchDetails) coverWork(key, linkedState, settings) else null
         var (built, cover) = try {
             coroutineScope {
-                val chaptersD = async { if (fetchChapters) timed("update.chapters") { buildChapters(key, linkedState, settings, intent, background, prefetch) } else null }
+                val chaptersD = async { if (fetchChapters) timed("update.chapters") { buildChapters(key, linkedState, settings, intent, background, prefetch, hostChapters) } else null }
                 val coverD = async { coverJob?.let { job -> withTimeoutOrNull(COVER_WAIT_MS) { job.await() } } }
                 val chapters = chaptersD.await()
                 // Chapters took longer than the cover's wait: a cover that finished meanwhile is used all the same.
@@ -727,7 +758,7 @@ class Aggregator(
                 )
                 saveState(state)
                 log("coverage for ${key.value}: promoted spare ${promote.joinToString { it.key }}")
-                built = buildChapters(key, state, settings, Refresh.ROUTINE, background)
+                built = buildChapters(key, state, settings, Refresh.ROUTINE, background, host = hostChapters)
             }
         }
 
@@ -744,7 +775,7 @@ class Aggregator(
                 if (added.isNotEmpty()) {
                     log("coverage for ${key.value}: linked ${added.joinToString()} after a wider search")
                     // Lists fetched a moment ago are reused; only the newly linked providers are asked.
-                    built = buildChapters(key, state, settings, Refresh.ROUTINE, background)
+                    built = buildChapters(key, state, settings, Refresh.ROUTINE, background, host = hostChapters)
                 }
             }
         }
@@ -895,6 +926,7 @@ class Aggregator(
         intent: Refresh,
         background: Boolean = false,
         prefetch: ListPrefetch? = null,
+        host: List<HostChapter> = emptyList(),
     ): Built = coroutineScope {
         val enabled = registry.enabled(settings).map { it.id }.toSet()
         val bound = state.bindings.filterKeys { it in enabled }.filterValues { !it.unverified }
@@ -924,11 +956,14 @@ class Aggregator(
                 else -> chapterFlights.run(cacheKey) { gate.withPermit { guarded(adapter, settings) { adapter.chapters(b.series, settings.languages) } } }
             }
             if (!fresh.isNullOrEmpty()) {
-                listCache.put(cacheKey, StoredChapterList.serializer(), StoredChapterList.of(sid, b.series.id, fresh))
-                return fresh
+                val previous = listCache.get(cacheKey, StoredChapterList.serializer(), Long.MAX_VALUE)
+                val kept = StoredChapterList.merged(previous, sid, b.series.id, fresh)
+                listCache.put(cacheKey, StoredChapterList.serializer(), kept)
+                if (kept.missing != null) log("$sid:${b.series.id}: list lost ${kept.missing.size} chapter(s) at once; kept until confirmed gone")
+                return if (kept.missing == null) fresh else kept.toChapters()
             }
             // Failed (or suddenly empty): keep the last known chapters so the list does not shrink.
-            return storedList(cacheKey, Long.MAX_VALUE)
+            return storedList(cacheKey, Long.MAX_VALUE) ?: fromHost(host, sid, b.series.id)
         }
 
         val results: Map<String, List<SourceChapter>?>
@@ -953,7 +988,8 @@ class Aggregator(
             results = jobs.mapValues { (sid, d) ->
                 if (d.isCompleted) d.getCompleted() else {
                     late += sid
-                    storedList(listKey(sid, bound.getValue(sid).series.id), Long.MAX_VALUE)
+                    val seriesId = bound.getValue(sid).series.id
+                    storedList(listKey(sid, seriesId), Long.MAX_VALUE) ?: fromHost(host, sid, seriesId)
                 }
             }
             if (late.isNotEmpty()) log("${key.value}: not waiting for ${late.joinToString()} (still answering; kept for the next refresh)")
@@ -976,17 +1012,13 @@ class Aggregator(
             null
         }
 
-        val seasoned = chapters.any { it.identity.season != null }
+        val numbers = HostNumbers.of(chapters)
         val entries = chapters.mapIndexed { i, c ->
             val ranked = ranker.rank(c.releases, settings).ifEmpty { c.releases }
             ChapterEntry(
                 url = ChapterUrl.build(key, c.key),
                 name = displayName(c, settings),
-                number = when {
-                    c.identity.kind != ChapterKind.MAIN -> c.identity.number?.toFloat() ?: -1f
-                    seasoned -> (i + 1).toFloat()
-                    else -> c.identity.number?.toFloat() ?: -1f
-                },
+                number = numbers[i],
                 uploadedAt = c.earliestUpload ?: 0L,
                 scanlator = c.sources.mapNotNull { registry[it]?.name }.joinToString(" · ").ifEmpty { null },
                 releases = ranked,
@@ -996,6 +1028,18 @@ class Aggregator(
     }
 
     private fun listKey(sourceId: String, seriesId: String) = "chl:$sourceId:$seriesId"
+
+    /**
+     * A provider's last known list rebuilt from the host's chapter records: every chapter whose release memo names this
+     * provider series, under the canonical key its URL carries (no label parsing, so identities cannot drift). Partial
+     * when memos were trimmed (long lists keep fewer releases per chapter); null when the host has none of its releases.
+     */
+    private fun fromHost(host: List<HostChapter>, sourceId: String, seriesId: String): List<SourceChapter>? =
+        host.mapNotNull { h ->
+            val r = h.releases.firstOrNull { it.sourceId == sourceId && it.seriesId == seriesId } ?: return@mapNotNull null
+            val chapterKey = ChapterUrl.parse(h.url)?.second?.substringBefore('@')?.substringBefore('#') ?: return@mapNotNull null
+            SourceChapter(sourceId, seriesId, r.chapterId, label = h.name ?: r.label, language = chapterKey.substringBefore(':'), canonicalKey = chapterKey)
+        }.distinctBy { it.id }.ifEmpty { null }
 
     /**
      * Linked providers refreshed on every library update: the [LEADERS] whose last known lists reach the highest
@@ -1614,6 +1658,7 @@ class Aggregator(
         }
         return buildString {
             id.season?.let { append("S").append(it).append(" · ") }
+            if (c.volumeKeyed) id.volume?.let { append("Vol. ").append(it).append(" · ") }
             append(base)
             id.part?.let { append(" (Part ").append(it).append(')') }
             c.title?.takeIf { id.kind != ChapterKind.UNKNOWN }?.let { append(": ").append(it) }

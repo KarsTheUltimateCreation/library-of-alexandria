@@ -372,7 +372,12 @@ class LibraryScaleBenchmark {
                         val truth = sr.truth(at)
                         lost += (before intersect truth).count { it !in after }
                         // Chapters that were already out for over an hour somewhere but are not listed yet.
-                        missingFresh += sr.truth(at - HOUR).count { it !in after }
+                        val miss = sr.truth(at - HOUR).filter { it !in after }
+                        missingFresh += miss.size
+                        if (miss.isNotEmpty() && System.getenv("LOA_SCALE_DEBUG") == "1" && missingFresh < 40) {
+                            println("DEBUG ${sr.index} ${sr.title} carriers=${sr.carriers} lag=${sr.lag} gaps=${sr.gaps} missing=$miss of ${sr.releases.size} " +
+                                "bindings=${update.state.bindings.mapValues { it.value.series.id + (if (it.value.unverified) "?" else "") }} spares=${update.state.spares.keys} misses=${update.state.misses.keys} unavailable=${update.unavailableSources} key=${e.key.value}")
+                        }
                         completeChapters += truth.count { it in after }
                         truthChapters += truth.size
                     }
