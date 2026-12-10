@@ -324,6 +324,45 @@ class OverhaulRegressionTest {
         assertNotNull(agg.update(key, changed.state, false, true, s).chapters)
     }
 
+    @Test
+    fun `an open does not wait behind a busy provider's queue and the idle lane verifies the link later`() = runTest {
+        val alpha = Chapters("alpha", (1..10).toList())
+        val beta = Chapters("beta", (1..12).toList())
+        val betaDetails = java.util.concurrent.atomic.AtomicInteger()
+        val countingBeta = object : SourceAdapter by beta {
+            override suspend fun details(series: SourceSeries) = beta.details(series).also { betaDetails.incrementAndGet() }
+        }
+        var betaBacklog = 10_000L // a bulk migration is queueing on beta
+        val store = InMemoryStore()
+        val cache = CacheManager(store, clock = { now })
+        val client = OkHttpClient()
+        val json = Json { ignoreUnknownKeys = true }
+        val agg = Aggregator(
+            SourceRegistry(listOf(alpha, countingBeta), ProviderHealth(store) { now }), MetadataResolver(MangaBakaClient(client, json, "t"), AniListClient(client, json, "t"), cache),
+            cache, fakeImageClient(), clock = { now }, detachedDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler),
+            backlogProbe = { if (it == "beta") betaBacklog else 0L }, tokensProbe = { if (it == "beta" && betaBacklog > 0) 0.0 else 5.0 },
+        )
+        val key = SeriesKey.Provider("alpha", "s-alpha")
+        val hinted = SeriesState(
+            key.value,
+            bindings = mapOf("beta" to Binding(SourceSeries("beta", "s-beta", "Example Series"), 0.5, "search hint", hint = true)),
+        )
+        val s = AggregatorSettings(qualityOptimization = false)
+        val opened = agg.update(key, hinted, true, true, s)
+        assertEquals(0, betaDetails.get(), "not verified behind the queue")
+        assertTrue(opened.state.bindings.getValue("beta").unverified)
+        assertEquals(10, opened.chapters!!.size, "alpha's chapters right away")
+
+        betaBacklog = 0L // the migration is over
+        testScheduler.advanceTimeBy(5_000) // a couple of the lane's idle checks
+        testScheduler.runCurrent()
+        assertEquals(1, betaDetails.get(), "verified in the background once beta is idle")
+        now += 2 * RefreshPolicy.HOUR
+        val next = agg.update(key, opened.state, false, true, s)
+        assertFalse(next.state.bindings.getValue("beta").unverified)
+        assertEquals(12, next.chapters!!.size, "beta's chapters from the next update on")
+    }
+
     // ------------------------------------------------------------------ cache
 
     @Test

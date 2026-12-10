@@ -344,6 +344,7 @@ class LibraryScaleBenchmark {
                 val perTitle = mutableListOf<Long>()
                 val searchMs = mutableListOf<Long>()
                 val openMs = mutableListOf<Long>()
+                val migrationStart = testScheduler.currentTime
                 val jobs = world.series.map { sr ->
                     launch {
                         gate.withPermit {
@@ -366,6 +367,9 @@ class LibraryScaleBenchmark {
                     }
                 }
                 jobs.forEach { it.join() }
+                p.extra["migrationMs"] = testScheduler.currentTime - migrationStart
+                // The app stays open a few minutes after a migration, as after an update (see LINGER_MS).
+                delay(LINGER_MS)
                 p.extra["matched"] = matched
                 p.extra["correctLinks"] = correct
                 p.extra["medianPerTitleMs"] = perTitle.sorted()[perTitle.size / 2]
