@@ -216,10 +216,8 @@ class ReaderResolver(
         }
         val decision = PageAlignment.decide(index, res.pages.size, altPages.size, { dims(res.pages.getOrNull(it)) }, { dims(altPages.getOrNull(it)) })
         when {
-            decision == null -> log("chapter ${res.chapterRef}: page $index not substituted (no matching page found on the other release)")
-            decision.evidence == PageAlignment.Evidence.UNVERIFIED ->
-                log("chapter ${res.chapterRef}: page $index replaced by the same position of another release with the same page count (order not verifiable: uniform page sizes)")
-            decision.target != index -> log("chapter ${res.chapterRef}: page $index replaced by page ${decision.target} of another release (${decision.evidence})")
+            decision == null -> log("chapter ${res.chapterRef}: page $index not substituted (no evidence that another release's page is the same page)")
+            else -> log("chapter ${res.chapterRef}: page $index replaced by page ${decision.target} of another release (${decision.evidence})")
         }
         return decision?.let { altPages.getOrNull(it.target) }
     }
