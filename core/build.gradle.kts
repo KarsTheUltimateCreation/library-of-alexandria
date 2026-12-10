@@ -6,6 +6,8 @@ plugins {
 // Bytecode targets Java 17 (what the extension runtimes accept) regardless of the build JDK.
 kotlin {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    // Deferred.getCompleted() after an isCompleted check, and kotlinx-coroutines-test's virtual time.
+    compilerOptions.optIn.add("kotlinx.coroutines.ExperimentalCoroutinesApi")
 }
 
 java {

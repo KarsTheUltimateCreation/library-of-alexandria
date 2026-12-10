@@ -1,13 +1,14 @@
 package eu.kanade.tachiyomi.extension.all.libraryofalexandria
 
 import alexandria.core.metadata.CatalogFilters
+import alexandria.core.sources.adapters.WeebCentralAdapter
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 
 /**
  * Browse/search filters. With MangaBaka enabled they are applied by its catalogue search. In the default
- * provider-only mode they go to the first browsing source with a filtered search of its own (WeebCentral), which
- * ignores values it has no counterpart for; without one they fall back to alexandria.core.merge.LocalFilters.
+ * provider-only mode they go to the first browsing source with a filtered search of its own (WeebCentral), so only
+ * the values it can apply are offered: an ignored one would silently show the unfiltered list.
  */
 object Filters {
 
@@ -58,7 +59,7 @@ object Filters {
         "Yuri" to "yuri",
     ).map { (n, v) -> Option(n, v) }
 
-    private class SortFilter : Filter.Select<String>("Sort by", SORTS.map { it.name }.toTypedArray())
+    private class SortFilter(val options: List<Option>) : Filter.Select<String>("Sort by", options.map { it.name }.toTypedArray())
 
     private class OptionBox(val option: Option) : Filter.CheckBox(option.name)
 
@@ -70,14 +71,22 @@ object Filters {
 
     private class GenreGroup(options: List<Option>) : Filter.Group<GenreState>("Genres (tap twice to exclude)", options.map { GenreState(it) })
 
-    fun list(): FilterList = FilterList(
-        Filter.Header("Without MangaBaka, filters use WeebCentral's catalogue"),
-        SortFilter(),
-        OptionGroup("Type", TYPES),
-        OptionGroup("Status", STATUSES),
-        OptionGroup("Content rating", RATINGS),
-        GenreGroup(GENRES),
-    )
+    /** [mangabaka]: filters go to MangaBaka's catalogue; otherwise only what WeebCentral's search can apply is offered. */
+    fun list(mangabaka: Boolean): FilterList {
+        if (mangabaka) {
+            return FilterList(SortFilter(SORTS), OptionGroup("Type", TYPES), OptionGroup("Status", STATUSES), OptionGroup("Content rating", RATINGS), GenreGroup(GENRES))
+        }
+        val sorts = SORTS.filter { it.value.isEmpty() || it.value in WeebCentralAdapter.SUPPORTED_SORTS }
+            .map { if (it.value == "score_desc") Option("Most followed", it.value) else it }
+        return FilterList(
+            Filter.Header("Filters use WeebCentral's catalogue (enable MangaBaka for more)"),
+            SortFilter(sorts),
+            OptionGroup("Type", TYPES.filter { WeebCentralAdapter.supportsType(it.value) }),
+            OptionGroup("Status", STATUSES.filter { WeebCentralAdapter.supportsStatus(it.value) }),
+            OptionGroup("Content rating", RATINGS),
+            GenreGroup(GENRES.filter { WeebCentralAdapter.supportsGenre(it.value) }),
+        )
+    }
 
     fun parse(filters: FilterList): CatalogFilters {
         var sort: String? = null
@@ -88,7 +97,7 @@ object Filters {
         val exclude = mutableListOf<String>()
         for (f in filters) {
             when (f) {
-                is SortFilter -> sort = SORTS.getOrNull(f.state)?.value?.ifEmpty { null }
+                is SortFilter -> sort = f.options.getOrNull(f.state)?.value?.ifEmpty { null }
                 is OptionGroup -> when (f.name) {
                     "Type" -> types = f.selected
                     "Status" -> statuses = f.selected

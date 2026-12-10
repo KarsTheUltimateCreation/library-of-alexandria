@@ -182,7 +182,7 @@ class ProviderOnlyTest {
         assertEquals(emptyList(), metadataRequests(), "requests: $requests")
         assertFalse(legacyUpdate.details.coverUrl.orEmpty().contains("mangabaka"), "no MangaBaka artwork: ${legacyUpdate.details.coverUrl}")
         assertTrue(legacyUpdate.details.description!!.contains("From MangaBaka:"), "stored information is kept")
-        assertTrue(legacyUpdate.details.description!!.contains("MangaBaka (CC BY-NC-SA 4.0)"), "and attributed")
+        assertTrue(legacyUpdate.details.description.contains("MangaBaka (CC BY-NC-SA 4.0)"), "and attributed")
         assertEquals("x", legacyUpdate.state.bindings["alpha"]?.series?.id, "the legacy entry keeps its stored link")
         assertEquals(15, legacyUpdate.chapters!!.size, "and fills from a source found without any metadata lookup")
         assertNull(agg.webUrl(legacyKey, settings)?.takeIf { "mangabaka" in it }, "web link points at a provider")
@@ -279,7 +279,7 @@ class ProviderOnlyTest {
         val agg3 = aggregator(listOf(b, c), store)
         val u = agg3.update(key, null, false, true, s)
         assertEquals(10, u.chapters!!.size)
-        assertTrue(u.chapters!!.all { it.url.startsWith(key.value + "|") }, "chapter URLs keep the series identity")
+        assertTrue(u.chapters.all { it.url.startsWith(key.value + "|") }, "chapter URLs keep the series identity")
     }
 
     @Test
@@ -446,7 +446,7 @@ class ProviderOnlyTest {
         now += CacheManager.DAY
         val during = agg.update(key, first.state, true, true, s)
         assertEquals(20, during.chapters!!.size, "beta's last known chapters are kept")
-        assertEquals(first.chapters!!.map { it.url }, during.chapters!!.map { it.url })
+        assertEquals(first.chapters.map { it.url }, during.chapters.map { it.url })
     }
 
     @Test

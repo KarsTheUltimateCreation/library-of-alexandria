@@ -70,9 +70,9 @@ class FallbackInterceptor(
         val fallbacks = resolution?.fallbacks.orEmpty().filter { SourcePolicy.allows(s, it.sourceId) }
         val recoverable = s.sourceFallback && resolver != null && resolution != null && fallbacks.isNotEmpty()
         val primaryAllowed = parsed?.sourceId?.let { SourcePolicy.allows(s, it) } ?: true
-        val primaryFailure = if (primaryAllowed) attempt(chain, request, buffer = recoverable) else Attempt(null, IOException("${parsed?.sourceId} is disabled in the source settings"))
+        val primaryFailure = if (primaryAllowed) attempt(chain, request, buffer = recoverable) else Attempt(null, IOException("${parsed.sourceId} is disabled in the source settings"))
         if (primaryFailure.response != null) return primaryFailure.response
-        if (!recoverable || parsed == null) throw primaryFailure.error!!
+        if (!recoverable) throw primaryFailure.error!!
         val (chapterRef, index) = parsed.chapterRef to parsed.index
 
         for (alt in fallbacks.take(MAX_ALTERNATIVES)) {
