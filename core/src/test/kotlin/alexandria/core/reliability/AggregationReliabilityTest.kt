@@ -122,6 +122,9 @@ class AggregationReliabilityTest {
         assertEquals(1, alpha.chapterCalls.get(), "duplicate calls within a minute share one fetch")
         now += 2 * 60_000
         agg.update(key, null, false, true, s, Refresh.EXPLICIT)
+        assertEquals(1, alpha.chapterCalls.get(), "a library update within the shortest interval reuses the list")
+        now += 14 * 60_000
+        agg.update(key, null, false, true, s, Refresh.EXPLICIT)
         assertEquals(2, alpha.chapterCalls.get(), "a real refresh fetches again")
         now += 10 * 60_000
         agg.update(key, null, false, true, s, Refresh.ROUTINE)
@@ -194,12 +197,12 @@ class AggregationReliabilityTest {
         val agg = aggregator(listOf(alpha, beta), listStore = listStore)
         agg.update(key, null, false, true, s)
         val writes = listStore.puts.get()
-        now += 5 * 60_000
+        now += 20 * 60_000 // past the shortest library-update interval
         agg.update(key, null, false, true, s, Refresh.EXPLICIT)
         assertEquals(2, alpha.chapterCalls.get())
         assertEquals(writes, listStore.puts.get())
         alpha.chapterNumbers = (1..11).toList()
-        now += 5 * 60_000
+        now += 20 * 60_000
         agg.update(key, null, false, true, s, Refresh.EXPLICIT)
         assertEquals(writes + 1, listStore.puts.get(), "a changed list is written")
     }

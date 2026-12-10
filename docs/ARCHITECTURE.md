@@ -210,10 +210,28 @@ covered by a JVM test that runs every workflow against clients that record each 
   fixed provider order. The first description of ≥ 80 characters wins (else the longest); authors, status, format,
   year and language come from the first source that knows them; genres and alternative titles are unions. The
   description's report names the source of each field.
-- *Library updates* (`getMangaUpdate` with `fetchDetails = false`) refresh the two linked providers whose last lists
-  reach furthest on every update, and the others when their list is older than 6 h; a pull-to-refresh asks everyone.
-  Searches they trigger take tokens from a shared, non-blocking per-provider budget (6/min) and are skipped (not
-  queued, not recorded as misses) when it is spent; the every-provider widening runs at most every 12 h per series.
+- *Library updates* (`getMangaUpdate` with `fetchDetails = false`) follow a per-series plan (`refresh/RefreshPolicy`,
+  `Aggregator.planRefresh`, 1.7). Each series' state remembers, per linked provider, when its list was last known
+  current, its highest chapter and a hash (`ListMark`, in the manga memo, so it survives list-cache eviction), plus
+  the series' release cadence. A provider's list is asked again when:
+  - its **update feed** lists the series as updated since the last check (`UpdateFeeds`: MangaPill's `/chapters`,
+    ~2 days in one request; MangaDex's chapter feed with the same filters as the series' list). A feed that reaches
+    back past the last check without listing the series confirms it unchanged; a feed that cannot be read or does
+    not reach back that far gives no verdict, and the interval decides;
+  - otherwise, its **adaptive interval** has elapsed: every update (≥ 15 min apart) when a release is due or overdue
+    (60 % of the median gap between recent releases), up to 36 h right after a release, 72 h for finished series or
+    ones without a release for 180 days. Providers other than the two **leaders** (highest chapter, then reliability,
+    then latency) wait at least 6 h;
+  - unless its rate limit is spent at that moment and another linked provider reaches at least as far: its last list
+    is reused (at most 48 h) instead of pacing the whole library at that provider's rate.
+  When every list is reused and the inputs equal those of the host's current list (`SeriesState.builtWith`: links,
+  list hashes, settings, `BUILD_VERSION`), the update returns no chapter list and the host keeps its rows untouched.
+  This needs the host to pass its chapters (Mihon does); otherwise the list is always rebuilt and returned.
+- *Discovery during library updates* is inline only for a series with fewer than two linked sources. Wider searches
+  (missing chapters) and providers skipped while busy go to a background lane (`scheduleDiscovery`): one job at a
+  time, deduplicated per series, serialized with that series' updates, waiting until the provider is idle (no queue,
+  a token free). Its links are kept apart (`lane:`) until the series' next update merges them, so a large library's
+  state-cache eviction cannot lose them. Searches take tokens from the shared per-provider budget (6/min).
   Provider search results and details are shared for 20 min between search, linking and updates (single-flight).
 
 **Per-series cap (1.6.8).** At most 5 sources are linked (read from and refreshed) per series. Discovery stops at the
@@ -235,7 +253,9 @@ fresh list lacks is kept only if its release memo shows it came solely from unav
 - Providers behind Cloudflare challenges or logins are not supported in the aggregation path.
 - Per-series source preferences are expressed as manual links in settings (no custom UI exists).
 - Translation accuracy is not assessed.
-- Page-level fallback cannot map pages between releases with different page counts.
+- Page-level fallback maps pages between releases by comparing the image sizes around the failed page (1.7,
+  `PageAlignment`): an inserted credits page is skipped, but releases whose pages all share one size and whose
+  counts differ cannot be aligned, and the page is not substituted (never a wrong page).
 - Image recovery after the headers arrived needs the image to be read by the interceptor first (bounded to 12 MB);
   it only happens on hosts that load images through the extension's client (verified in Mihon's source, **not
   verified for Tachimanga**). Larger images stream as before and cannot be recovered mid-download.
@@ -246,7 +266,10 @@ fresh list lacks is kept only if its release memo shows it came solely from unav
 - Provider-only mode cannot use MangaBaka's catalogue: filtered browsing depends on what providers report, there is
   no original-run chapter count (so "likely untranslated" ranges are not reported), and popular/latest lists are the
   providers' own.
-- Library updates take a new chapter from a non-leading provider up to 6 h later than from a leading one.
+- Library updates take a new chapter from a non-leading provider up to 6 h later than from a leading one, and a
+  series that is not yet due (adaptive interval) on a provider without an update feed up to 36 h later (72 h for
+  finished series). Providers with a feed (MangaPill, MangaDex) report changes on the next update.
+- WeebCentral's latest list has no timestamps, so it cannot confirm a series unchanged and is not used as a feed.
 - Service cool-downs are kept in memory only; after an app restart a service is asked again (and re-pauses on 429).
 - Asura Scans chapters with scrambled (tiled) pages and premium/early-access chapters are not readable from Asura;
   other providers' releases serve them.

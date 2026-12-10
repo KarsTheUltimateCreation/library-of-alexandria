@@ -33,6 +33,7 @@ import alexandria.core.model.SeriesMetadata
 import alexandria.core.model.SourceChapter
 import alexandria.core.model.SourceSeries
 import alexandria.core.normalization.ChapterKind
+import alexandria.core.normalization.ChapterNumber
 import alexandria.core.normalization.SearchRelevance
 import alexandria.core.normalization.TitleNormalizer
 import alexandria.core.quality.ImageProbe
@@ -41,6 +42,9 @@ import alexandria.core.ranking.SourceRanker
 import alexandria.core.reconciliation.CanonicalChapter
 import alexandria.core.reconciliation.ChapterReconciler
 import alexandria.core.reconciliation.HostNumbers
+import alexandria.core.refresh.ListMark
+import alexandria.core.refresh.RefreshPolicy
+import alexandria.core.refresh.UpdateFeeds
 import alexandria.core.reconciliation.Release
 import alexandria.core.sources.ProviderRole
 import alexandria.core.sources.SourceAdapter
@@ -60,6 +64,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
@@ -105,6 +110,15 @@ data class SeriesState(
     val spares: Map<String, Binding> = emptyMap(),
     /** Last host library update of this entry (a chapters-only refresh carrying the entry's memo): it is in a library. */
     val libraryAt: Long = 0,
+    /** Per linked provider: when its chapter list was last known current, its head and hash ([RefreshPolicy]). */
+    val lists: Map<String, ListMark> = emptyMap(),
+    /** Median gap between recent releases, and the latest release time (adaptive library-update interval). */
+    val cadenceMs: Long? = null,
+    val lastReleaseAt: Long? = null,
+    /** Fingerprint of what the last chapter list was built from: unchanged inputs give the host's list back unchanged. */
+    val builtWith: Int? = null,
+    /** Providers a library update skipped while linking (busy, out of budget): searched later in the background. */
+    val deferred: Set<String> = emptySet(),
 )
 
 /** One search/browse result. [hit] is the provider entry it was built from (for local filtering), when there is one. */
@@ -615,6 +629,8 @@ class Aggregator(
         titleHint: String? = null,
         recovered: Map<String, String> = emptyMap(),
         hostChapters: List<HostChapter> = emptyList(),
+        /** False for internal rebuilds whose chapter list the host never receives (page resolution). */
+        deliver: Boolean = true,
     ): SeriesUpdate {
         val flightKey = "${key.value}|$fetchDetails|$fetchChapters"
         // Join an identical request, or one doing strictly more (details + chapters covers chapters only).
@@ -632,7 +648,7 @@ class Aggregator(
         // rewrite the series' state (the later save could drop a link the other just made).
         val run: suspend () -> SeriesUpdate = {
             seriesLocks[Math.floorMod(key.value.hashCode(), seriesLocks.size)].withLock {
-                updateNow(key, knownState, fetchDetails, fetchChapters, settings, intent, titleHint, recovered, hostChapters)
+                updateNow(key, knownState, fetchDetails, fetchChapters, settings, intent, titleHint, recovered, hostChapters, deliver)
             }
         }
         val mine = CompletableDeferred<SeriesUpdate>()
@@ -662,6 +678,7 @@ class Aggregator(
         titleHint: String?,
         recovered: Map<String, String>,
         hostChapters: List<HostChapter>,
+        deliver: Boolean,
     ): SeriesUpdate {
         // The user opening a series: every source's chapter list only needs its series id, so it is asked right away,
         // alongside the details and link verification, instead of after them (an opening then takes about as long as
@@ -673,8 +690,14 @@ class Aggregator(
             loadState(key, knownState).bindings.forEach { (sid, b) -> p.start(sid, b.series, withDetails = b.unverified || sid == anchorSid) }
         }
         // Opened right after a search: its background completion may be about to add this result's other sources.
-        if (fetchDetails) sessionWork[key.value]?.let { job -> withTimeoutOrNull(SESSION_JOIN_MS) { job.join() } }
+        if (fetchDetails) sessionWork[key.value]?.let { job -> timed("update.sessionJoin") { withTimeoutOrNull(SESSION_JOIN_MS) { job.join() } } }
         var state = absorbAliases(key, recoverBindings(loadState(key, knownState), recovered, titleHint))
+        // Links the background lane made since the last update (kept apart from the state, which may have been evicted).
+        cache.get(LANE_PREFIX + key.value, LANE_SERIALIZER, Long.MAX_VALUE)?.let { lane ->
+            val fresh = lane.filterKeys { sid -> sid !in state.bindings && state.rejected[sid] != lane.getValue(sid).series.id }
+            if (fresh.isNotEmpty()) state = state.copy(bindings = state.bindings + fresh, deferred = state.deferred - fresh.keys)
+            cache.remove(LANE_PREFIX + key.value)
+        }
         prefetch?.let { p ->
             state.bindings.forEach { (sid, b) ->
                 p.start(sid, b.series, withDetails = b.unverified || sid == (key as? SeriesKey.Provider)?.sourceId)
@@ -702,10 +725,34 @@ class Aggregator(
         }
         var reference = merged(state)?.metadata ?: titleHint?.takeIf { it.isNotBlank() }?.let { SeriesMetadata(TITLE_ONLY, title = it) }
 
-        // 2. Link providers: the most promising ones first (see resolveBindings), unless asked to be thorough.
-        if (reference != null) state = timed("update.linking") { resolveBindings(key, reference, state, settings, deep = settings.deepDiscovery, background = background) }
+        // 2. Link providers: the most promising ones first (see resolveBindings), unless asked to be thorough. A library
+        //    update verifies links but searches for new ones only when fewer than [INLINE_DISCOVERY_BELOW] are linked; otherwise discovery runs
+        //    in the background lane ([scheduleDiscovery]) and never holds up the update.
+        val enabledNow = enabledIds(settings)
+        val linkedBefore = state.bindings.count { (sid, b) -> !b.unverified && sid in enabledNow }
+        if (reference != null) {
+            // Never discovered (only the entry source): searched inline, as a series must not wait a whole update for
+            // its other sources. With two or more, discovery runs in the background lane.
+            val search = !background || linkedBefore < INLINE_DISCOVERY_BELOW
+            state = timed("update.linking") { resolveBindings(key, reference, state, settings, deep = settings.deepDiscovery, background = background, search = search) }
+        }
         saveState(state)
         reference = merged(state)?.metadata ?: reference
+
+        // 2b. A library update whose plan reuses every list (update feeds, adaptive intervals) and whose inputs are those
+        //     the host's list was built from: the host keeps its chapters; nothing is fetched or rebuilt. Only when the
+        //     host passed its chapters back (a host that does not would otherwise be told the list is empty).
+        val libraryUpdate = background && fetchChapters && intent == Refresh.EXPLICIT && deliver && !gallery
+        val reuse = if (libraryUpdate) timed("update.plan") { planRefresh(state, settings) } else emptyMap()
+        if (libraryUpdate && hostChapters.isNotEmpty() && state.builtWith != null) {
+            val bound = state.bindings.filter { (sid, b) -> !b.unverified && sid in enabledNow }.keys
+            if (bound.isNotEmpty() && reuse.keys.containsAll(bound) && state.builtWith == buildFingerprint(state, settings)) {
+                state = state.copy(lists = state.lists + reuse.mapNotNull { (sid, at) -> state.lists[sid]?.let { sid to it.copy(at = maxOf(it.at, at)) } })
+                saveState(state)
+                if (state.deferred.isNotEmpty() && reference != null) scheduleDiscovery(key, reference, settings, wide = false, state)
+                return SeriesUpdate(buildDetails(key, state, null, null, settings, titleHint), null, state, null)
+            }
+        }
 
         // 3 + 4. Chapters and cover are independent: fetch them concurrently. The cover is optional: it may delay the
         //    update by at most COVER_WAIT_MS from here; after that the best cover already known is shown and the
@@ -714,7 +761,7 @@ class Aggregator(
         val coverJob = if (fetchDetails) coverWork(key, linkedState, settings) else null
         var (built, cover) = try {
             coroutineScope {
-                val chaptersD = async { if (fetchChapters) timed("update.chapters") { buildChapters(key, linkedState, settings, intent, background, prefetch, hostChapters) } else null }
+                val chaptersD = async { if (fetchChapters) timed("update.chapters") { buildChapters(key, linkedState, settings, intent, background, prefetch, hostChapters, reuse) } else null }
                 val coverD = async { coverJob?.let { job -> withTimeoutOrNull(COVER_WAIT_MS) { job.await() } } }
                 val chapters = chaptersD.await()
                 // Chapters took longer than the cover's wait: a cover that finished meanwhile is used all the same.
@@ -763,10 +810,14 @@ class Aggregator(
         }
 
         val canWiden = !background || clock() - state.wideAt > BACKGROUND_WIDEN_MS
-        if (intent == Refresh.EXPLICIT && built != null && reference != null && !gallery && !settings.deepDiscovery && canWiden &&
+        // A library update leaves wider searches to the background lane unless no linked source lists anything.
+        if (background && built != null && built.contributing.isNotEmpty() && reference != null && !gallery && intent == Refresh.EXPLICIT) {
+            val wide = canWiden && needsMoreCoverage(state, built, reference, settings)
+            if (wide || state.deferred.isNotEmpty()) scheduleDiscovery(key, reference, settings, wide, state)
+        } else if (intent == Refresh.EXPLICIT && built != null && reference != null && !gallery && !settings.deepDiscovery && canWiden &&
             needsMoreCoverage(state, built, reference, settings)
         ) {
-            val wider = resolveBindings(key, reference, state, settings, deep = true, background = background)
+            val wider = timed("update.widen") { resolveBindings(key, reference, state, settings, deep = true, background = background) }
                 .let { if (background) it.copy(wideAt = clock()) else it }
             if (wider != state) {
                 val added = wider.bindings.keys - state.bindings.keys
@@ -780,9 +831,24 @@ class Aggregator(
             }
         }
         built?.let { canonical[key.value] = it.canonical.associateBy { c -> c.key } }
+        var entries = built?.entries
+        built?.let { b ->
+            // The series remembers its lists (marks), its release cadence and what the host's list was built from.
+            val previous = state.builtWith
+            state = state.copy(
+                lists = (state.lists + b.marks).filterKeys { it in state.bindings },
+                cadenceMs = b.cadenceMs ?: state.cadenceMs,
+                lastReleaseAt = b.lastReleaseAt ?: state.lastReleaseAt,
+            )
+            val complete = deliver && intent == Refresh.EXPLICIT && b.unavailable.isEmpty() && b.late.isEmpty()
+            state = state.copy(builtWith = if (complete) buildFingerprint(state, settings) else null)
+            saveState(state)
+            // Same inputs as the list the host has (every list unchanged): it keeps its chapters, no rewrite of each row.
+            if (libraryUpdate && complete && hostChapters.isNotEmpty() && previous != null && previous == state.builtWith) entries = null
+        }
         val details = buildDetails(key, state, cover, built?.report, settings, titleHint)
         // Sources not waited for are missing from this list only: hosts keep the chapters they have, as for a failure.
-        return SeriesUpdate(details, built?.entries, state, built?.report, built?.let { it.unavailable + it.late }.orEmpty())
+        return SeriesUpdate(details, entries, state, built?.report, built?.let { it.unavailable + it.late }.orEmpty())
     }
 
     /**
@@ -861,6 +927,10 @@ class Aggregator(
         val contributing: Set<String>,
         /** Linked providers not waited for, without a last known list: missing from this list only (not failing). */
         val late: Set<String> = emptySet(),
+        /** New list marks for the series' state ([SeriesState.lists]). */
+        val marks: Map<String, ListMark> = emptyMap(),
+        val cadenceMs: Long? = null,
+        val lastReleaseAt: Long? = null,
     )
 
     /** Linked series providers that could still be searched for this series (not bound, not recently missed). */
@@ -927,22 +997,23 @@ class Aggregator(
         background: Boolean = false,
         prefetch: ListPrefetch? = null,
         host: List<HostChapter> = emptyList(),
+        /** Library update: providers whose list is reused without asking (sid -> when it is known current). */
+        reuse: Map<String, Long> = emptyMap(),
     ): Built = coroutineScope {
         val enabled = registry.enabled(settings).map { it.id }.toSet()
         val bound = state.bindings.filterKeys { it in enabled }.filterValues { !it.unverified }
         val gate = Semaphore(settings.maxConcurrentSearches.coerceIn(1, 6))
-        val leaders = if (background && intent == Refresh.EXPLICIT) leadingSources(bound) else bound.keys
-        fun freshFor(sid: String) = when {
-            intent == Refresh.ROUTINE -> settings.chapterCacheMinutes * CacheManager.MINUTE
-            // Library updates ask the providers furthest ahead every time and the others a few times a day: a new
-            // chapter appears on the leaders first, and the rest only back them up (gaps, fallback).
-            sid !in leaders -> SECONDARY_REFRESH_MS
-            else -> EXPLICIT_REUSE_MS
+        fun freshFor(sid: String) = when (intent) {
+            Refresh.ROUTINE -> settings.chapterCacheMinutes * CacheManager.MINUTE
+            Refresh.EXPLICIT -> EXPLICIT_REUSE_MS
         }
+        val fetchedNow = ConcurrentHashMap<String, Boolean>()
         /** One provider's list: fresh, else the last known one; null when there is none at all (unavailable). */
         suspend fun providerList(sid: String, b: Binding): List<SourceChapter>? {
             val adapter = registry[sid] ?: return emptyList()
             val cacheKey = listKey(sid, b.series.id)
+            // A library update's plan: this list is current (update feed, or its interval has not elapsed).
+            if (sid in reuse) (storedList(cacheKey, Long.MAX_VALUE) ?: fromHost(host, sid, b.series.id))?.let { return it }
             // Fresh enough for this kind of request: no network call at all.
             storedList(cacheKey, freshFor(sid))?.let { return it }
             // A library update does not queue behind a provider that is already saturated: its last list serves
@@ -956,6 +1027,7 @@ class Aggregator(
                 else -> chapterFlights.run(cacheKey) { gate.withPermit { guarded(adapter, settings) { adapter.chapters(b.series, settings.languages) } } }
             }
             if (!fresh.isNullOrEmpty()) {
+                fetchedNow[sid] = true
                 val previous = listCache.get(cacheKey, StoredChapterList.serializer(), Long.MAX_VALUE)
                 val kept = StoredChapterList.merged(previous, sid, b.series.id, fresh)
                 listCache.put(cacheKey, StoredChapterList.serializer(), kept)
@@ -1024,7 +1096,23 @@ class Aggregator(
                 releases = ranked,
             )
         }.asReversed() // hosts expect newest first
-        Built(entries, report, chapters, unavailable.toSet(), lists.keys, late.filter { it !in lists }.toSet())
+        // What the series' state remembers of each list ([RefreshPolicy]): lists fetched now get a new mark; reused
+        // ones keep theirs, moved forward when the update feed confirmed them.
+        val now = clock()
+        val heads = HashMap<String, alexandria.core.normalization.ChapterNumber>()
+        result.chapters.filter { it.identity.kind == ChapterKind.MAIN }.forEach { c ->
+            val n = c.effectiveNumber ?: return@forEach
+            c.sources.forEach { sid -> if (heads[sid]?.let { it < n } != false) heads[sid] = n }
+        }
+        val marks = lists.mapNotNull { (sid, list) ->
+            when {
+                fetchedNow[sid] == true -> sid to RefreshPolicy.mark(list, now, heads[sid])
+                sid in reuse -> state.lists[sid]?.let { m -> sid to m.copy(at = maxOf(m.at, reuse.getValue(sid))) }
+                else -> null
+            }
+        }.toMap()
+        val (cadence, lastRelease) = RefreshPolicy.cadence(chapters)
+        Built(entries, report, chapters, unavailable.toSet(), lists.keys, late.filter { it !in lists }.toSet(), marks, cadence, lastRelease)
     }
 
     private fun listKey(sourceId: String, seriesId: String) = "chl:$sourceId:$seriesId"
@@ -1040,21 +1128,6 @@ class Aggregator(
             val chapterKey = ChapterUrl.parse(h.url)?.second?.substringBefore('@')?.substringBefore('#') ?: return@mapNotNull null
             SourceChapter(sourceId, seriesId, r.chapterId, label = h.name ?: r.label, language = chapterKey.substringBefore(':'), canonicalKey = chapterKey)
         }.distinctBy { it.id }.ifEmpty { null }
-
-    /**
-     * Linked providers refreshed on every library update: the [LEADERS] whose last known lists reach the highest
-     * chapter, plus any provider without a stored list.
-     */
-    private fun leadingSources(bound: Map<String, Binding>): Set<String> {
-        val latest = bound.mapValues { (sid, b) ->
-            storedList(listKey(sid, b.series.id), Long.MAX_VALUE)?.mapNotNull { c ->
-                ChapterLabelParser.parse(c.label, c.number, c.volume).identity.takeIf { it.kind == ChapterKind.MAIN }?.number?.toFloat()
-            }?.maxOrNull()
-        }
-        val missing = latest.filterValues { it == null }.keys
-        val top = latest.filterValues { it != null }.entries.sortedByDescending { it.value!! }.take(LEADERS).map { it.key }
-        return missing + top
-    }
 
     private fun storedList(cacheKey: String, maxAgeMs: Long): List<SourceChapter>? =
         listCache.get(cacheKey, StoredChapterList.serializer(), maxAgeMs)?.toChapters()
@@ -1093,7 +1166,7 @@ class Aggregator(
         var refreshed = false
         suspend fun rebuild(intent: Refresh): List<Release>? {
             refreshed = true
-            update(key, null, fetchDetails = false, fetchChapters = true, settings, intent)
+            update(key, null, fetchDetails = false, fetchChapters = true, settings, intent, deliver = false)
             return canonical[key.value]?.get(chapterKey)?.releases
         }
         val known = offlineCanonical(key, settings)?.get(chapterKey)?.releases
@@ -1142,6 +1215,10 @@ class Aggregator(
         settings: AggregatorSettings,
         deep: Boolean,
         background: Boolean = false,
+        /** False: verify and apply links only, no search for new ones. */
+        search: Boolean = true,
+        /** Search only these providers (the background lane's deferred ones). */
+        only: Set<String>? = null,
     ): SeriesState {
         var state = state0
         val enabled = enabledIds(settings)
@@ -1206,6 +1283,7 @@ class Aggregator(
         }
         val now = clock()
         if (isGallery(key)) return state // other sites' copies were linked from search; series providers never carry it
+        if (!search) return state
         // Re-search providers that had no match weekly, not on every library refresh.
         val candidates = discoverable(state, meta, settings)
         val linked = state.bindings.count { (sid, b) -> !b.unverified && registry[sid] != null && (settings.enabledSources.isEmpty() || sid in settings.enabledSources) }
@@ -1218,7 +1296,20 @@ class Aggregator(
             linked >= TARGET_LINKED -> emptyList()
             else -> discoveryOrder(candidates, meta, settings).take(INITIAL_DISCOVERY)
         }
-        if (background) toFind = toFind.filter { backlog(it.id) < BUSY_MS && discoveryToken(it.id) }
+        // Providers skipped earlier only because they were busy are owed a search: first in line (within the cap).
+        if (only != null) {
+            toFind = if (free > 0) candidates.filter { it.id in only } else emptyList()
+        } else if (background && deep && free > 0) {
+            toFind = (candidates.filter { it.id in state.deferred } + toFind).distinct()
+        }
+        var deferred = state.deferred.filter { sid -> candidates.any { it.id == sid } }.toSet() - toFind.map { it.id }.toSet()
+        if (background) {
+            val (now2, later) = toFind.partition { backlog(it.id) < BUSY_MS && discoveryToken(it.id) }
+            toFind = now2
+            // Skipped for now (busy, budget spent), not missed: searched later by the background lane.
+            deferred = deferred + later.map { it.id }
+        }
+        state = state.copy(deferred = deferred)
         if (toFind.isEmpty()) return state
 
         // Corroborating evidence lives in the merged details of what is already linked (authors, year, alt titles).
@@ -1288,11 +1379,14 @@ class Aggregator(
 
     private fun backlog(sourceId: String): Long = backlogProbe(sourceId)
 
+    /** No request queued and at least one rate-limit token free (unknown limiter: idle). */
+    private fun idle(sourceId: String): Boolean = backlogProbe(sourceId) == 0L && (tokensProbe(sourceId) ?: 1.0) >= 1.0
+
     /** Shared per-provider budget for searches made by library updates; never waits. */
     private val discoveryBudget = ConcurrentHashMap<String, RateLimiter>()
 
     private suspend fun discoveryToken(sourceId: String): Boolean =
-        discoveryBudget.getOrPut(sourceId) { RateLimiter(BACKGROUND_SEARCHES_PER_MINUTE, CacheManager.MINUTE, key = "discovery-$sourceId") }.acquire(0)
+        discoveryBudget.getOrPut(sourceId) { RateLimiter(BACKGROUND_SEARCHES_PER_MINUTE, CacheManager.MINUTE, key = "discovery-$sourceId", clock = clock) }.acquire(0)
 
     // ---------------------------------------------------------------- discovery statistics
 
@@ -1404,11 +1498,11 @@ class Aggregator(
     fun lastTimings(): Map<String, Long> = phaseTimes.toMap()
 
     private inline fun <T> timed(phase: String, block: () -> T): T {
-        val t0 = System.nanoTime()
+        val t0 = clock()
         try {
             return block()
         } finally {
-            val ms = (System.nanoTime() - t0) / 1_000_000
+            val ms = clock() - t0
             phaseTimes[phase] = ms
             if (ms >= SLOW_PHASE_MS) log("timing $phase: $ms ms")
         }
@@ -1482,6 +1576,111 @@ class Aggregator(
     }
 
     private fun enabledIds(settings: AggregatorSettings): Set<String> = registry.enabled(settings).map { it.id }.toSet()
+
+    // ---------------------------------------------------------------- library-update plan ([RefreshPolicy])
+
+    /** Shared provider update feeds: one request answers for every series of a provider. */
+    val feeds = UpdateFeeds(clock) { adapter, page -> adapter.updates(page) }
+
+    /**
+     * Linked providers whose list a library update reuses without asking, with the time it is known current:
+     * the provider's update feed confirms it unchanged, or (no feed answer) its adaptive interval has not elapsed.
+     * A feed listing the series as updated always means "ask". Providers with no mark, or an open circuit, are left to
+     * [buildChapters]' usual handling.
+     */
+    private suspend fun planRefresh(state: SeriesState, settings: AggregatorSettings): Map<String, Long> {
+        val enabled = enabledIds(settings)
+        val bound = state.bindings.filter { (sid, b) -> !b.unverified && sid in enabled }
+        if (bound.isEmpty()) return emptyMap()
+        val now = clock()
+        val leaders = RefreshPolicy.leaders(bound.keys, state.lists, registry.health)
+        val status = merged(state)?.metadata?.status ?: PublicationStatus.UNKNOWN
+        val interval = RefreshPolicy.interval(state.cadenceMs, state.lastReleaseAt, status, now)
+        val reuse = HashMap<String, Long>()
+        for ((sid, b) in bound) {
+            val mark = state.lists[sid] ?: continue
+            if (registry.health.isCircuitOpen(sid)) continue
+            val adapter = registry[sid] ?: continue
+            when (feeds.changedSince(adapter, b.series.id, mark.at)?.first) {
+                true -> continue
+                false -> reuse[sid] = now
+                null -> {
+                    val wait = if (sid in leaders) interval else maxOf(interval, RefreshPolicy.SECONDARY_INTERVAL)
+                    if (now - mark.at < wait) reuse[sid] = mark.at
+                }
+            }
+        }
+        // A due list on a provider whose rate limit is spent right now: a library update runs series one after another,
+        // so waiting for it would pace the whole library at that provider's rate. Its last list is reused (refreshed on
+        // a later update, when it has tokens) when another linked provider reaches at least as far, so no newer chapter
+        // can be missed for it, and the list is not too old.
+        val heads = bound.keys.associateWith { sid -> state.lists[sid]?.head?.let(ChapterNumber::parse) }
+        for (sid in bound.keys) {
+            if (sid in reuse) continue
+            val mark = state.lists[sid] ?: continue
+            val head = heads[sid] ?: continue
+            if (now - mark.at >= RefreshPolicy.MAX_DEFER || (tokensProbe(sid) ?: 1.0) >= 1.0) continue
+            val covered = bound.keys.any { other ->
+                other != sid && !registry.health.isCircuitOpen(other) && heads[other]?.let { it >= head } == true
+            }
+            if (covered) reuse[sid] = mark.at
+        }
+        return reuse
+    }
+
+    /** What a chapter list is built from: links, each list's content, the settings. Equal: the same list comes out. */
+    private fun buildFingerprint(state: SeriesState, settings: AggregatorSettings): Int {
+        val enabled = enabledIds(settings)
+        val links = state.bindings.filter { (sid, b) -> !b.unverified && sid in enabled }.toSortedMap()
+            .map { (sid, b) -> listOf(sid, b.series.id, b.manual, state.lists[sid]?.hash, state.lists[sid]?.size) }
+        return listOf(BUILD_VERSION, links, settings, manualUnlinks(state.key, settings)).hashCode()
+    }
+
+    // ---------------------------------------------------------------- background discovery lane
+
+    private val discoveryGate = Semaphore(DISCOVERY_JOBS)
+    private val discoveryQueued: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * Searches for more providers of a library series after its update returned (wider coverage, providers skipped
+     * while busy): library updates never wait for discovery. Bounded ([DISCOVERY_JOBS]), deduplicated per series,
+     * serialized with the series' updates; the same per-provider discovery budget as before. New links are used from
+     * the series' next update (their chapters are fetched then).
+     */
+    private fun scheduleDiscovery(key: SeriesKey, reference: SeriesMetadata, settings: AggregatorSettings, wide: Boolean, known: SeriesState) {
+        if (!discoveryQueued.add(key.value)) return
+        coverScope.launch {
+            try {
+                discoveryGate.withPermit {
+                    seriesLocks[Math.floorMod(key.value.hashCode(), seriesLocks.size)].withLock {
+                        val state = loadState(key, known)
+                        if (state.bindings.isEmpty()) return@withLock
+                        // Nobody waits for this: a deferred provider's queue (a library update using it) may drain first.
+                        // Background priority: it waits until the provider is idle (no queue, a token free), so it never
+                        // delays a library update or reading that uses the same provider.
+                        state.deferred.forEach { sid -> withTimeoutOrNull(LANE_WAIT_MS) { while (!idle(sid)) delay(LANE_POLL_MS) } }
+                        // Only the providers owed a search, unless coverage asks for a wider one.
+                        val only = if (wide) null else state.deferred
+                        val wider = resolveBindings(key, reference, state, settings, deep = true, background = true, only = only)
+                            .let { if (wide) it.copy(wideAt = clock()) else it }
+                        val added = wider.bindings.keys - state.bindings.keys
+                        saveState(wider)
+                        if (added.isNotEmpty()) {
+                            // Also kept apart, small: a large library's next update may come after this state was evicted.
+                            cache.put(LANE_PREFIX + key.value, LANE_SERIALIZER, wider.bindings.filterKeys { it in added })
+                            log("coverage for ${key.value}: linked ${added.joinToString()} in the background")
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("background discovery for ${key.value} failed: ${e.javaClass.simpleName}")
+            } finally {
+                discoveryQueued.remove(key.value)
+            }
+        }
+    }
 
     /**
      * Whether an image may be loaded under the current source policy: a provider's (named, or owning the URL's host)
@@ -1835,6 +2034,18 @@ class Aggregator(
 
         /** Cover comparisons running at once (they continue in the background after an update stopped waiting). */
         const val COVER_JOBS = 2
+        const val DISCOVERY_JOBS = 1
+        const val INLINE_DISCOVERY_BELOW = 2
+        const val LANE_WAIT_MS = 120_000L
+        const val LANE_PREFIX = "lane:"
+        val LANE_SERIALIZER = kotlinx.serialization.builtins.MapSerializer(String.serializer(), Binding.serializer())
+        const val LANE_POLL_MS = 2_000L
+
+        /**
+         * Version of how chapter lists are built (names, numbers, keys, ordering). Raise it whenever that changes, so
+         * library updates rewrite lists whose inputs are unchanged instead of leaving the host's rows as they were.
+         */
+        const val BUILD_VERSION = 1
 
         /** Phases slower than this are logged. */
         const val SLOW_PHASE_MS = 500L

@@ -1,6 +1,8 @@
 package alexandria.core
 
 import alexandria.core.cache.CacheManager
+import alexandria.core.refresh.FeedEntry
+import alexandria.core.refresh.FeedPage
 import alexandria.core.cache.ChapterRetention
 import alexandria.core.cache.InMemoryStore
 import alexandria.core.cache.KeyValueStore
@@ -181,6 +183,22 @@ class LibraryScaleBenchmark {
             return list
         }
 
+        /** Half the providers publish a "latest updates" feed (as MangaPill's /chapters and WeebCentral's latest do). */
+        val hasFeed = id in FEED_PROVIDERS
+
+        override suspend fun updates(page: Int): FeedPage? {
+            if (!hasFeed) return null
+            request(counters.listing)
+            if (down) throw HttpError(503, "$baseUrl/updates")
+            val at = now()
+            val all = world.series.asSequence().filter { id in it.carriers }.mapNotNull { s ->
+                val lag = s.lag.getValue(id) * HOUR
+                (1..s.releases.size).lastOrNull { s.visible(id, it, at) }?.let { n -> FeedEntry("w${s.index}", s.releases[n - 1] + lag) }
+            }.sortedByDescending { it.updatedAt }.toList()
+            val from = (page - 1) * FEED_PAGE
+            return FeedPage(all.drop(from).take(FEED_PAGE), all.size > from + FEED_PAGE)
+        }
+
         override suspend fun pages(chapter: SourceChapter, dataSaver: Boolean): List<ReaderPage> {
             request(counters.pages)
             return (0 until 20).map { ReaderPage(it, "https://img.$id.sim/${chapter.id}/$it.jpg") }
@@ -249,6 +267,16 @@ class LibraryScaleBenchmark {
         return p
     }
 
+    /** Aggregator log lines, summarised per kind when LOA_SCALE_DEBUG=1 (phase timings, fallbacks, discovery). */
+    private val notes = ConcurrentHashMap<String, MutableList<Long>>()
+
+    private fun note(message: String) {
+        if (System.getenv("LOA_SCALE_DEBUG") != "1") return
+        val timing = Regex("""^timing ([\w.]+): (\d+) ms""").find(message)
+        val kind = timing?.groupValues?.get(1) ?: message.replace(Regex("""[\w-]*\d[\w-]*"""), "#").take(70)
+        notes.getOrPut(kind) { java.util.Collections.synchronizedList(mutableListOf()) } += timing?.groupValues?.get(2)?.toLong() ?: 0L
+    }
+
     private fun usedHeapMb(): Long {
         repeat(3) { System.gc(); Thread.sleep(50) }
         val rt = Runtime.getRuntime()
@@ -289,7 +317,7 @@ class LibraryScaleBenchmark {
             val json = Json { ignoreUnknownKeys = true }
             val agg = Aggregator(
                 SourceRegistry(providers, ProviderHealth(store, now)), MetadataResolver(MangaBakaClient(client, json, "t"), AniListClient(client, json, "t"), cache),
-                cache, fakeImageClient(), clock = now, listCache = lists, detachedDispatcher = dispatcher,
+                cache, fakeImageClient(), clock = now, listCache = lists, detachedDispatcher = dispatcher, log = ::note,
                 backlogProbe = { id -> byId[id]?.limiter?.backlogMs() ?: 0L }, tokensProbe = { id -> byId[id]?.limiter?.availableTokens() },
             )
             val s = AggregatorSettings()
@@ -314,14 +342,19 @@ class LibraryScaleBenchmark {
                 var matched = 0
                 var correct = 0
                 val perTitle = mutableListOf<Long>()
+                val searchMs = mutableListOf<Long>()
+                val openMs = mutableListOf<Long>()
                 val jobs = world.series.map { sr ->
                     launch {
                         gate.withPermit {
                             val t0 = testScheduler.currentTime
                             val card = agg.search(sr.title, s).firstOrNull { it.title.equals(sr.title, ignoreCase = true) }
+                            searchMs += testScheduler.currentTime - t0
                             if (card != null) {
                                 matched++
+                                val t1 = testScheduler.currentTime
                                 val update = agg.update(card.key, null, fetchDetails = true, fetchChapters = true, s)
+                                openMs += testScheduler.currentTime - t1
                                 val e = HostEntry(card.key, sr.title, null, emptyList())
                                 record(e, update)
                                 host[sr.index] = e
@@ -337,6 +370,10 @@ class LibraryScaleBenchmark {
                 p.extra["correctLinks"] = correct
                 p.extra["medianPerTitleMs"] = perTitle.sorted()[perTitle.size / 2]
                 p.extra["p90PerTitleMs"] = perTitle.sorted()[perTitle.size * 9 / 10]
+                p.extra["medianSearchMs"] = searchMs.sorted()[searchMs.size / 2]
+                p.extra["p90SearchMs"] = searchMs.sorted()[searchMs.size * 9 / 10]
+                p.extra["medianOpenMs"] = openMs.sorted()[openMs.size / 2]
+                p.extra["p90OpenMs"] = openMs.sorted()[openMs.size * 9 / 10]
             }
 
             /** One host library update of every entry, one at a time; optional concurrent reading. */
@@ -359,6 +396,8 @@ class LibraryScaleBenchmark {
                     val refreshStart = testScheduler.currentTime
                     var lost = 0
                     var missingFresh = 0
+                    var missingLinked = 0
+                    var missingWrong = 0
                     var completeChapters = 0L
                     var truthChapters = 0L
                     for (sr in world.series) {
@@ -366,7 +405,8 @@ class LibraryScaleBenchmark {
                         val before = chapterNumbers(e)
                         val at = now()
                         val update = agg.update(e.key, e.memo, fetchDetails = false, fetchChapters = true, s, Refresh.EXPLICIT, titleHint = e.title,
-                            recovered = e.chapters.flatMap { it.releases }.groupBy { it.sourceId }.mapValues { (_, rs) -> rs.first().seriesId })
+                            recovered = e.chapters.flatMap { it.releases }.groupBy { it.sourceId }.mapValues { (_, rs) -> rs.first().seriesId },
+                            hostChapters = e.chapters.map { alexandria.core.HostChapter(it.url, null, it.releases) })
                         record(e, update)
                         val after = chapterNumbers(e)
                         val truth = sr.truth(at)
@@ -374,6 +414,11 @@ class LibraryScaleBenchmark {
                         // Chapters that were already out for over an hour somewhere but are not listed yet.
                         val miss = sr.truth(at - HOUR).filter { it !in after }
                         missingFresh += miss.size
+                        val wrongLink = update.state.bindings.values.any { !it.unverified && it.series.id != "w${sr.index}" }
+                        if (wrongLink) missingWrong += miss.size
+                        // Out for over an hour on a provider this series is linked to, yet not listed: a refresh miss.
+                        val linked = update.state.bindings.filterValues { !it.unverified }.keys.filter { it in sr.carriers }
+                        missingLinked += (1..sr.releases.size).count { n -> n !in after && linked.any { sr.visible(it, n, at - HOUR) } }
                         if (miss.isNotEmpty() && System.getenv("LOA_SCALE_DEBUG") == "1" && missingFresh < 40) {
                             println("DEBUG ${sr.index} ${sr.title} carriers=${sr.carriers} lag=${sr.lag} gaps=${sr.gaps} missing=$miss of ${sr.releases.size} " +
                                 "bindings=${update.state.bindings.mapValues { it.value.series.id + (if (it.value.unverified) "?" else "") }} spares=${update.state.spares.keys} misses=${update.state.misses.keys} unavailable=${update.unavailableSources} key=${e.key.value}")
@@ -383,10 +428,23 @@ class LibraryScaleBenchmark {
                     }
                     val refreshMs = testScheduler.currentTime - refreshStart
                     reader?.join()
+                    // The process lingers a few minutes after a library update (background work may finish; its
+                    // requests count in this phase, its time is not part of refreshMs).
+                    delay(LINGER_MS)
                     p.extra["refreshMs"] = refreshMs
                     p.extra["perSeriesMs"] = refreshMs / host.size.coerceAtLeast(1)
                     p.extra["lostChapters"] = lost
                     p.extra["missingOlderThan1h"] = missingFresh
+                    p.extra["missingOnLinked"] = missingLinked
+                    p.extra["missingOnWrongLinks"] = missingWrong
+                    // Coverage: linked providers per series, and how many carriers are linked.
+                    val linkedCounts = world.series.mapNotNull { sr -> host[sr.index]?.memo?.bindings?.count { !it.value.unverified } }
+                    p.extra["avgLinked"] = "%.2f".format(linkedCounts.average())
+                    p.extra["carriersLinked"] = world.series.sumOf { sr -> host[sr.index]?.memo?.bindings?.count { (sid, b) -> !b.unverified && sid in sr.carriers } ?: 0 }
+                    p.extra["freshestLinked"] = world.series.count { sr ->
+                        val first = sr.carriers.minByOrNull { sr.lag.getValue(it) }
+                        host[sr.index]?.memo?.bindings?.get(first)?.unverified == false
+                    }
                     p.extra["completeness"] = "%.4f".format(completeChapters.toDouble() / truthChapters)
                     if (readLatencies.isNotEmpty()) {
                         p.extra["readMedianMs"] = readLatencies.sorted()[readLatencies.size / 2]
@@ -403,6 +461,11 @@ class LibraryScaleBenchmark {
             refresh("refresh+96h", 24)
 
             val heap = usedHeapMb() - heap0
+            // Measured objects must still be reachable when the heap is read (else the JIT lets the GC take them).
+            java.lang.ref.Reference.reachabilityFence(agg)
+            java.lang.ref.Reference.reachabilityFence(host)
+            java.lang.ref.Reference.reachabilityFence(cache)
+            java.lang.ref.Reference.reachabilityFence(lists)
             out = buildString {
                 append("{\"size\":").append(n).append(",\"heapMb\":").append(heap)
                 append(",\"storeChars\":").append(store.chars() + listStore.chars())
@@ -411,6 +474,8 @@ class LibraryScaleBenchmark {
                 append(",\"phases\":[").append(phases.joinToString(",") { it.json() }).append("]}")
             }
             println("size $n done: $out")
+            notes.entries.sortedByDescending { it.value.size }.take(25).forEach { (k, v) -> println("NOTE ${v.size}x $k" + if (v.any { it > 0 }) " median ${v.sorted()[v.size / 2]} max ${v.max()}" else "") }
+            notes.clear()
         }
         return out
     }
@@ -418,5 +483,8 @@ class LibraryScaleBenchmark {
     private companion object {
         const val HOUR = 3_600_000L
         const val DAY = 24 * HOUR
+        val FEED_PROVIDERS = setOf("alpha", "delta", "zeta")
+        const val FEED_PAGE = 40
+        const val LINGER_MS = 5 * 60_000L
     }
 }

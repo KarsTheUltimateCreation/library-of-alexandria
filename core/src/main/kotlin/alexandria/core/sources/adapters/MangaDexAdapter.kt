@@ -17,6 +17,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Headers
+import alexandria.core.refresh.FeedEntry
+import alexandria.core.refresh.FeedPage
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -79,6 +81,31 @@ class MangaDexAdapter(private val ctx: AdapterContext) : SourceAdapter {
             .englishAvailable()
             .build()
         return get<MdList<MdManga>>(url).data.map { it.toSeries() }
+    }
+
+    /**
+     * Recently readable chapters, newest first, with exactly the filters of [chapters] (English, the same ratings, no
+     * future, external, empty or unavailable chapters): a series missing here has no new chapter its list would show.
+     */
+    override suspend fun updates(page: Int): FeedPage? {
+        val url = "$api/chapter".toHttpUrl().newBuilder()
+            .addQueryParameter("limit", FEED_LIMIT.toString())
+            .addQueryParameter("offset", ((page - 1) * FEED_LIMIT).toString())
+            .addQueryParameter("order[readableAt]", "desc")
+            .addQueryParameter("includeFuturePublishAt", "0")
+            .addQueryParameter("includeExternalUrl", "0")
+            .addQueryParameter("includeEmptyPages", "0")
+            .addQueryParameter("includeUnavailable", "0")
+            .contentRatings()
+            .addQueryParameter("translatedLanguage[]", "en")
+            .build()
+        val list = get<MdList<MdChapter>>(url)
+        val entries = list.data.mapNotNull { c ->
+            val manga = c.relationships.firstOrNull { it.type == "manga" }?.id ?: return@mapNotNull null
+            val at = c.attributes.readableAt?.let { runCatching { OffsetDateTime.parse(it).toInstant().toEpochMilli() }.getOrNull() } ?: return@mapNotNull null
+            FeedEntry(manga, at)
+        }
+        return FeedPage(entries, hasMore = page * FEED_LIMIT < list.total)
     }
 
     override suspend fun details(series: SourceSeries): SourceSeries {
@@ -203,6 +230,7 @@ class MangaDexAdapter(private val ctx: AdapterContext) : SourceAdapter {
     }
 
     companion object {
+        const val FEED_LIMIT = 100
         const val ID = "mangadex"
     }
 }
