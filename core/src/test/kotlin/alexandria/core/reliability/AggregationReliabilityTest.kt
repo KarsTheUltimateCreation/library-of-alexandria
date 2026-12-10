@@ -257,7 +257,7 @@ class AggregationReliabilityTest {
         val complete = Provider("omega", (1..20).toList())
         val agg = aggregator(listOf(alpha) + partial + complete)
         val update = agg.update(key, null, fetchDetails = true, fetchChapters = true, s)
-        assertEquals(20, update.chapters!!.size, update.chapters!!.map { it.name }.toString())
+        assertEquals(20, update.chapters!!.size, update.chapters.map { it.name }.toString())
         assertTrue("omega" in update.state.bindings)
     }
 

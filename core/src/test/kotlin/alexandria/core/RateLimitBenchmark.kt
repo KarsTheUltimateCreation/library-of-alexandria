@@ -197,6 +197,5 @@ class RateLimitBenchmark {
         }
         println(out)
         System.getenv("LOA_BENCH_OUT")?.takeIf { it.isNotBlank() }?.let { File(it).writeText(out) }
-        Unit
     }
 }

@@ -381,7 +381,7 @@ class Release1610Test {
         // Opened at once: waits (bounded) for the background search instead of linking fewer sources.
         val opened = agg.update(card.key, null, true, true, s)
         assertTrue("wide" in opened.state.bindings && !opened.state.bindings.getValue("wide").unverified, opened.state.bindings.keys.toString())
-        assertEquals(4, opened.chapters!!.size, opened.chapters!!.map { it.name }.toString())
+        assertEquals(4, opened.chapters!!.size, opened.chapters.map { it.name }.toString())
         assertFalse("late" in opened.state.bindings, "the open did not wait for it")
 
         advanceTimeBy(10_000)
@@ -519,7 +519,7 @@ class Release1610Test {
         assertTrue(update.state.bindings["hentai20"]?.manual == true, "the manual link is kept, unused")
 
         // Reading: releases of hidden providers in the host's memo, a prepared fallback, lazy pages.
-        val chapter = update.chapters!!.first()
+        val chapter = update.chapters.first()
         val memo = explicit.map { Release(it, "${it}1", "$it-c1", "Chapter 1", "en") }
         val res = agg.pages(chapter.url, memo + chapter.releases, off)
         assertFalse(res.chosen.sourceId in explicit)
@@ -556,7 +556,7 @@ class Release1610Test {
         val off = s.copy(highQualityCovers = true, enabledSources = setOf("alpha"))
         val after = agg.update(key, null, true, false, off)
         assertFalse(after.details.coverUrl!!.contains("hentai20"), after.details.coverUrl)
-        assertTrue(FallbackInterceptor.decodeCoverToken(after.details.coverUrl!!.substringAfter("#loa-c=", "")).none { "hentai20" in it.u || it.p == "hentai20" })
+        assertTrue(FallbackInterceptor.decodeCoverToken(after.details.coverUrl.substringAfter("#loa-c=", "")).none { "hentai20" in it.u || it.p == "hentai20" })
         // Search cards: the best cover remembered from the earlier opening is not used either.
         assertTrue(agg.search("Example Story", off).none { it.coverUrl.orEmpty().contains("hentai20") })
 

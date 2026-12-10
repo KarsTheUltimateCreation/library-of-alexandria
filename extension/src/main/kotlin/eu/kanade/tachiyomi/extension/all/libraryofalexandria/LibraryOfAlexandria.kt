@@ -135,7 +135,7 @@ class LibraryOfAlexandria : HttpSource(), ConfigurableSource {
         return MangasPage(cards.map { it.toSManga() }, more)
     }
 
-    override fun getFilterList(): FilterList = Filters.list()
+    override fun getFilterList(): FilterList = Filters.list(settings().mangabaka)
 
     override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage {
         val catalogFilters = runCatching { Filters.parse(filters) }.getOrNull()

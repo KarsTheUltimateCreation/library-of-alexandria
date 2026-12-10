@@ -137,7 +137,7 @@ class LiveIntegrationTest {
         val update = agg.update(card.key, null, fetchDetails = true, fetchChapters = true, settings)
         println("bindings: " + update.state.bindings.map { (k, v) -> "$k=${v.series.title}" })
         val multi = update.chapters!!.filter { c -> c.releases.map { it.sourceId }.distinct().size >= 2 }
-        println("chapters: ${update.chapters!!.size}, with 2+ providers: ${multi.size}")
+        println("chapters: ${update.chapters.size}, with 2+ providers: ${multi.size}")
         println("report: " + update.report?.summaryLines())
         assertTrue(multi.isNotEmpty(), "expected overlapping providers for Berserk")
         val target = multi[multi.size / 2]

@@ -176,5 +176,13 @@ class WeebCentralAdapter(ctx: AdapterContext) : HtmlAdapter(ctx) {
         private fun key(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
 
         internal fun tag(genre: String): String? = key(genre).let { TAGS[it] ?: TAG_ALIASES[it] }
+
+        /** Catalogue sort values with a counterpart here ([filtered] treats any other as the default). */
+        val SUPPORTED_SORTS = setOf("latest", "published_start_date_desc", "published_start_date_asc", "score_desc", "name_asc", "name_desc")
+
+        /** Whether [filtered] can apply a catalogue type, status or genre value (others are ignored). */
+        fun supportsType(type: String) = type in TYPES
+        fun supportsStatus(status: String) = status in STATUSES
+        fun supportsGenre(genre: String) = tag(genre) != null
     }
 }
